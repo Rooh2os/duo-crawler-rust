@@ -31,10 +31,10 @@ struct Args {
     #[arg(long, env = "DUO_DATA_DIR", default_value = ".")]
     data_dir: String,
     /// Run without web UI (headless). Uses settings/env for crawl config.
-    #[arg(long, env = "DUO_HEADLESS", default_value_t = false)]
+    #[arg(long, env = "DUO_HEADLESS", default_value_t = false, value_parser = clap::builder::BoolishValueParser::new())]
     headless: bool,
     /// Auto-start a crawl on boot (useful for headless/docker)
-    #[arg(long, env = "DUO_AUTOSTART", default_value_t = false)]
+    #[arg(long, env = "DUO_AUTOSTART", default_value_t = false, value_parser = clap::builder::BoolishValueParser::new())]
     autostart: bool,
     /// Starting username (overrides settings on boot when autostarting)
     #[arg(long, env = "DUO_START_USERNAME")]
