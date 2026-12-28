@@ -1,7 +1,7 @@
 use axum::{
     extract::{Path, Query, State},
     http::{header, StatusCode},
-    response::{Html, IntoResponse, Response},
+    response::{Html, IntoResponse},
     routing::{get, post},
     Json, Router,
 };
@@ -48,24 +48,30 @@ async fn status(State(state): State<AppState>) -> impl IntoResponse {
     }
 }
 
+fn masked_settings_json(settings: &crate::config::Settings) -> serde_json::Value {
+    let mut s = serde_json::to_value(settings).unwrap_or_else(|_| json!({}));
+    let token = settings.jwt_token.clone();
+    if let Some(obj) = s.as_object_mut() {
+        // Never send the raw JWT back to the browser; keep only a masked hint.
+        obj.remove("jwt_token");
+    }
+    if token.len() > 10 {
+        let masked = format!("{}...{}", &token[..6], &token[token.len() - 4..]);
+        s["jwt_token_masked"] = json!(masked);
+    }
+    s
+}
+
 async fn get_settings(State(state): State<AppState>) -> impl IntoResponse {
     let settings = state.settings().await;
-    // do not leak full jwt by default? keep it (local tool) - but mask partially
-    let mut s = serde_json::to_value(&settings).unwrap_or(json!({}));
-    if let Some(tok) = s.get("jwt_token").and_then(|v| v.as_str()) {
-        if tok.len() > 10 {
-            let masked = format!("{}...{}", &tok[..6], &tok[tok.len()-4..]);
-            s["jwt_token_masked"] = json!(masked);
-        }
-    }
-    Json(json!({"ok": true, "settings": s}))
+    Json(json!({"ok": true, "settings": masked_settings_json(&settings)}))
 }
 
 async fn set_settings(State(state): State<AppState>, Json(body): Json<crate::config::Settings>) -> impl IntoResponse {
     match state.update_settings(body).await {
         Ok(s) => {
             state.log("info", "Settings updated").await;
-            Json(json!({"ok": true, "settings": s})).into_response()
+            Json(json!({"ok": true, "settings": masked_settings_json(&s)})).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"error": e.to_string()}))).into_response(),
     }
@@ -116,19 +122,30 @@ async fn lookup_profile(State(state): State<AppState>, Path(username): Path<Stri
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"error":e.to_string()}))).into_response(),
     };
     // try live fetch, fall back to DB
-    match client.fetch_profile(&username, None).await {
-        Ok(Some(p)) => {
+    match client.fetch_profile_base(&username, None).await {
+        Ok(Some(mut p)) => {
             let uid = p.user_id.clone().unwrap_or_default();
-            let (followers, following, social_error) = if !uid.is_empty() {
-                let (fo, fi) = tokio::join!(client.fetch_followers(&uid), client.fetch_following(&uid));
-                let mut errs = Vec::new();
-                let followers = match fo { Ok(v) => v, Err(e) => { errs.push(e.to_string()); vec![] } };
-                let following = match fi { Ok(v) => v, Err(e) => { errs.push(e.to_string()); vec![] } };
-                let social_error = if errs.is_empty() { None } else { Some(errs.join("; ")) };
-                (followers, following, social_error)
-            } else { (vec![], vec![], None) };
-            // cache into db (non-crawled upsert)
-            let _ = state.0.db.save_crawl_result(&p, &followers, &following, 0);
+            let (extra, fo, fi) = if !uid.is_empty() {
+                tokio::join!(
+                    client.fetch_extra_courses(&uid),
+                    client.fetch_followers(&uid),
+                    client.fetch_following(&uid),
+                )
+            } else {
+                (Ok(vec![]), Ok(vec![]), Ok(vec![]))
+            };
+            if let Ok(extra) = extra {
+                crate::duolingo::DuolingoClient::apply_extra_courses(&mut p, extra);
+            }
+            let mut errs = Vec::new();
+            let followers = match fo { Ok(v) => v, Err(e) => { errs.push(e.to_string()); vec![] } };
+            let following = match fi { Ok(v) => v, Err(e) => { errs.push(e.to_string()); vec![] } };
+            let social_error = if errs.is_empty() { None } else { Some(errs.join("; ")) };
+
+            // Only mark the profile as fully crawled/cached when both social lists succeeded.
+            if social_error.is_none() {
+                let _ = state.0.db.save_crawl_result(&p, &followers, &following, 0);
+            }
             Json(json!({"ok":true, "profile": ProfileResponse{found:true, profile:Some(p), followers, following, error:social_error}})).into_response()
         }
         Ok(None) => {

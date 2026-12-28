@@ -292,6 +292,8 @@
 <script>
 let lastLogSeq = 0;
 let logs = [];
+let logsInFlight = false;
+let statusInFlight = false;
 
 function showTab(name){
   for(const t of ['logs','profile','cluster','help']){
@@ -310,6 +312,8 @@ async function api(path, opts={}){
 }
 
 async function refreshStatus(){
+  if(statusInFlight) return;
+  statusInFlight = true;
   try{
     const j = await api('/api/status');
     const s = j.status;
@@ -323,18 +327,26 @@ async function refreshStatus(){
     document.getElementById('stQueue').textContent = s.checkpoint?.queue_count ?? s.queue_size ?? 0;
     renderCluster(s.workers||[]);
   }catch(e){ /* ignore transient */ }
+  finally{ statusInFlight = false; }
 }
 
 async function refreshLogs(){
+  if(logsInFlight) return;
+  logsInFlight = true;
   try{
     const j = await api('/api/logs?since='+lastLogSeq);
     const newLogs = j.logs || [];
-    if(newLogs.length){
-      for(const l of newLogs){ logs.push(l); lastLogSeq = Math.max(lastLogSeq, l.seq); }
+    let changed = false;
+    for(const l of newLogs){
+      if(l.seq <= lastLogSeq) continue;
+      logs.push(l); lastLogSeq = l.seq; changed = true;
+    }
+    if(changed){
       if(logs.length>1500) logs = logs.slice(-1200);
       renderLogs();
     }
   }catch(e){}
+  finally{ logsInFlight = false; }
 }
 function renderLogs(){
   const el = document.getElementById('logs');
@@ -357,8 +369,6 @@ async function loadSettings(){
   set('request_delay_ms', s.request_delay_ms);
   set('skip_scanned', s.skip_scanned);
   set('infinite', s.infinite);
-  // don't overwrite jwt if already typed and server masked only
-  if(s.jwt_token && !s.jwt_token_masked) set('jwt_token', s.jwt_token);
   document.getElementById('jwtMasked').textContent = s.jwt_token_masked ? ('Stored token: '+s.jwt_token_masked+' (leave blank to keep existing)') : '';
   set('cluster_primary_url', s.cluster_primary_url);
   set('cluster_node_name', s.cluster_node_name);
@@ -376,7 +386,7 @@ function val(id){ return document.getElementById(id).value; }
 function boolVal(id){ return val(id) === 'true'; }
 function numOrNull(id){ const v = val(id).trim(); if(v==='') return null; const n = Number(v); return Number.isFinite(n)? n : null; }
 
-async function saveSettings(){
+async function saveSettings(silent=false){
   // We need to send full Settings shape; load current then overlay
   const cur = (await api('/api/settings')).settings;
   const s = {...cur};
@@ -402,20 +412,23 @@ async function saveSettings(){
   s.gephi_host = val('gephi_host').trim();
   s.gephi_port = Number(val('gephi_port')||8080);
   s.gephi_workspace = val('gephi_workspace').trim();
-  // keep plugins on by default
-  s.plugin_cluster = true; s.plugin_discord = true; s.plugin_gephi = true; s.plugin_exports = true;
+  // preserve plugin toggles from the server instead of forcing them back on
+  if(s.plugin_cluster === undefined) s.plugin_cluster = true;
+  if(s.plugin_discord === undefined) s.plugin_discord = true;
+  if(s.plugin_gephi === undefined) s.plugin_gephi = true;
+  if(s.plugin_exports === undefined) s.plugin_exports = true;
   await api('/api/settings', {method:'POST', body: JSON.stringify(s)});
   document.getElementById('jwt_token').value = '';
-  await loadSettings();
-  alert('Settings saved.');
+  if(!silent){
+    await loadSettings();
+    alert('Settings saved.');
+  }
 }
 
-async function startCrawl(){ try{ await saveSettingsQuiet(); const j=await api('/api/crawl/start',{method:'POST'}); await refreshAll(); } catch(e){ alert(e.message); } }
+async function startCrawl(){ try{ await saveSettings(true); await api('/api/crawl/start',{method:'POST'}); await refreshAll(); } catch(e){ alert(e.message); } }
 async function resumeCrawl(){ try{ const j=await api('/api/crawl/resume',{method:'POST'}); await refreshAll(); } catch(e){ alert(e.message); } }
 async function stopCrawl(){ try{ const j=await api('/api/crawl/stop',{method:'POST'}); await refreshAll(); } catch(e){ alert(e.message); } }
 async function clearDb(){ if(!confirm('Clear the entire SQLite database? This cannot be undone.')) return; try{ await api('/api/db/clear',{method:'POST'}); await refreshAll(); } catch(e){ alert(e.message); } }
-async function saveSettingsQuiet(){ try{ await saveSettings(); } catch(e){ console.warn(e); } }
-
 function exportData(kind){ window.location = '/api/export/' + kind; }
 
 async function lookupProfile(){

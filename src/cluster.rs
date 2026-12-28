@@ -168,22 +168,68 @@ pub async fn submit_results(state: &AppState, req: SubmitRequest, worker_ip: Str
     check_secret(&settings.cluster_secret, &req.secret)?;
 
     let mut accepted = 0usize;
-    let mut batch: Vec<(Profile, Vec<Friend>, Vec<Friend>, u32)> = Vec::new();
+    let mut batch: Vec<(&Profile, &[Friend], &[Friend], u32, bool)> = Vec::new();
     let mut to_unlease: Vec<String> = Vec::new();
 
     for r in &req.results {
         to_unlease.push(r.username.to_lowercase());
         if let Some(profile) = &r.profile {
-            batch.push((profile.clone(), r.followers.clone(), r.following.clone(), r.depth));
+            batch.push((profile, r.followers.as_slice(), r.following.as_slice(), r.depth, r.error.is_none()));
             accepted += 1;
-        } else {
-            // errored/not found - just unlease so it can be retried or ignored; mark as crawled-empty? no.
         }
     }
 
     if !batch.is_empty() {
-        state.0.db.save_crawl_batch(&batch)?;
+        state.0.db.save_crawl_batch_refs_with_flags(&batch)?;
         state.0.runtime.crawled_this_run.fetch_add(accepted as u64, Ordering::Relaxed);
+    }
+
+    // Update the shared checkpoint queue with newly discovered neighbors so
+    // workers can lease the next BFS frontier instead of stopping at depth 0.
+    let existing = state.0.db.load_checkpoint()?;
+    if existing.is_some() || accepted > 0 {
+        let (start, visited_vec, mut queue, mut crawled_count) = match existing {
+            Some(v) => v,
+            None => {
+                let first = req.results.iter().find(|r| r.profile.is_some()).map(|r| r.username.clone())
+                    .unwrap_or_else(|| settings.start_username.clone());
+                let start = if settings.start_username.trim().is_empty() { first } else { settings.start_username.clone() };
+                (start, Vec::new(), Vec::new(), 0u64)
+            }
+        };
+        let mut visited: HashSet<String> = visited_vec.into_iter().map(|u| u.to_lowercase()).collect();
+        // Remove completed/not-found tasks from the queue, but keep transient failures
+        // so another worker can retry them.
+        let finished_lower: HashSet<String> = req.results.iter()
+            .filter(|r| r.profile.is_some() || r.error.as_deref() == Some("not found"))
+            .map(|r| r.username.to_lowercase())
+            .collect();
+        queue.retain(|(u, _)| !finished_lower.contains(&u.to_lowercase()));
+        let mut in_queue: HashSet<String> = queue.iter().map(|(u, _)| u.to_lowercase()).collect();
+
+        let include_followers = settings.crawl_direction == "both" || settings.crawl_direction == "followers";
+        let include_following = settings.crawl_direction == "both" || settings.crawl_direction == "following";
+        for r in &req.results {
+            let lower = r.username.to_lowercase();
+            visited.insert(lower.clone());
+            let Some(_) = &r.profile else { continue };
+            if let Some(max_depth) = settings.max_depth {
+                if r.depth >= max_depth { continue; }
+            }
+            let next_depth = r.depth + 1;
+            let mut push_list = |list: &[Friend]| {
+                for f in list {
+                    let k = f.username.to_lowercase();
+                    if visited.contains(&k) || !in_queue.insert(k) { continue; }
+                    queue.push((f.username.clone(), next_depth));
+                }
+            };
+            if include_followers { push_list(&r.followers); }
+            if include_following { push_list(&r.following); }
+        }
+        crawled_count += accepted as u64;
+        let visited_out: Vec<String> = visited.into_iter().collect();
+        state.0.db.save_checkpoint(&start, &visited_out, &queue, crawled_count)?;
     }
 
     // remove leases
@@ -223,7 +269,8 @@ pub async fn run_worker_loop(state: AppState) {
     loop {
         if state.0.runtime.stop_requested.load(Ordering::Relaxed) {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            // in worker mode stop_requested means pause; allow restart by external toggle
+            // in worker mode stop_requested means pause; resume clears the flag
+            continue;
         }
         let settings = state.settings().await;
         if settings.cluster_mode != "worker" || !settings.plugin_cluster {
@@ -313,7 +360,7 @@ pub async fn run_worker_loop(state: AppState) {
 
 async fn crawl_task(client: crate::duolingo::DuolingoClient, task: LeaseTask, direction: String, delay_ms: u64) -> SubmittedResult {
     if delay_ms > 0 { tokio::time::sleep(Duration::from_millis(delay_ms)).await; }
-    let profile = match client.fetch_profile(&task.username, task.user_id_hint.as_deref()).await {
+    let mut profile = match client.fetch_profile_base(&task.username, task.user_id_hint.as_deref()).await {
         Ok(Some(p)) => p,
         Ok(None) => return SubmittedResult { username: task.username, depth: task.depth, profile: None, followers: vec![], following: vec![], error: Some("not found".into()) },
         Err(e) => return SubmittedResult { username: task.username, depth: task.depth, profile: None, followers: vec![], following: vec![], error: Some(e.to_string()) },
@@ -321,15 +368,21 @@ async fn crawl_task(client: crate::duolingo::DuolingoClient, task: LeaseTask, di
     let uid = profile.user_id.clone().unwrap_or_default();
     let mut followers = vec![];
     let mut following = vec![];
+    let mut errs = Vec::new();
     if !uid.is_empty() {
         let want_followers = direction == "both" || direction == "followers";
         let want_following = direction == "both" || direction == "following";
-        let (fo, fi) = tokio::join!(
+        let (extra, fo, fi) = tokio::join!(
+            client.fetch_extra_courses(&uid),
             async { if want_followers { client.fetch_followers(&uid).await } else { Ok(vec![]) } },
             async { if want_following { client.fetch_following(&uid).await } else { Ok(vec![]) } },
         );
-        followers = fo.unwrap_or_default();
-        following = fi.unwrap_or_default();
+        if let Ok(extra) = extra {
+            crate::duolingo::DuolingoClient::apply_extra_courses(&mut profile, extra);
+        }
+        match fo { Ok(v) => followers = v, Err(e) => errs.push(format!("followers: {}", e)) }
+        match fi { Ok(v) => following = v, Err(e) => errs.push(format!("following: {}", e)) }
     }
-    SubmittedResult { username: profile.username.clone(), depth: task.depth, profile: Some(profile), followers, following, error: None }
+    let error = if errs.is_empty() { None } else { Some(errs.join("; ")) };
+    SubmittedResult { username: profile.username.clone(), depth: task.depth, profile: Some(profile), followers, following, error }
 }

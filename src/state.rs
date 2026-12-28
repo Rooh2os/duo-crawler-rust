@@ -88,7 +88,12 @@ impl AppState {
     pub async fn new(config: Config) -> Result<Self> {
         let db_path = config.db_path();
         let db = Arc::new(Db::open(&db_path)?);
-        let http = DuolingoClient::new(&config.settings.jwt_token)?;
+        // A malformed stored token should not prevent the server from starting;
+        // fall back to an unauthenticated client and let the user fix it in the UI.
+        let http = DuolingoClient::new(&config.settings.jwt_token).unwrap_or_else(|e| {
+            tracing::warn!("Invalid stored JWT token ({}); starting without auth", e);
+            DuolingoClient::new("").expect("empty client")
+        });
         let inner = Inner {
             config: RwLock::new(config),
             db,
@@ -124,6 +129,11 @@ impl AppState {
     pub async fn update_settings(&self, mut new_settings: Settings) -> Result<Settings> {
         new_settings.sanitize();
         let mut cfg = self.0.config.write().await;
+        // Blank JWT in the UI means "keep existing token" so masked settings
+        // can be saved without leaking or clearing the stored token.
+        if new_settings.jwt_token.trim().is_empty() && !cfg.settings.jwt_token.trim().is_empty() {
+            new_settings.jwt_token = cfg.settings.jwt_token.clone();
+        }
         cfg.settings = new_settings.clone();
         cfg.save_settings()?;
         Ok(new_settings)
@@ -205,5 +215,13 @@ impl AppState {
     pub async fn shutdown(&self) {
         self.0.runtime.stop_requested.store(true, Ordering::SeqCst);
         self.0.runtime.notify.notify_waiters();
+        // Give the crawl task a short window to drain in-flight work and save
+        // its checkpoint before the process exits.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+        while self.0.runtime.running.load(Ordering::Relaxed)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
 }

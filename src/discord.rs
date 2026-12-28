@@ -5,7 +5,9 @@ pub async fn send_webhook(url: &str, content: &str) -> Result<()> {
     if url.trim().is_empty() {
         return Ok(());
     }
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()?;
     let body = json!({
         "username": "Duo Crawler",
         "content": content,

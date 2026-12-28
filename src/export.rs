@@ -1,6 +1,5 @@
 use anyhow::Result;
 use serde_json::Value;
-use std::collections::HashMap;
 
 use crate::db::Db;
 
@@ -136,13 +135,12 @@ pub fn export_html_map(db: &Db, limit: usize) -> Result<String> {
         .into_iter()
         .filter(|(s, t)| allowed.contains(&s.to_lowercase()) && allowed.contains(&t.to_lowercase()))
         .collect();
-    let nodes_json = serde_json::to_string(&users)?;
-    let edges_json = serde_json::to_string(
-        &edges
-            .iter()
-            .map(|(s, t)| serde_json::json!({"source": s, "target": t}))
-            .collect::<Vec<_>>(),
-    )?;
+    let nodes_json = js_json_safe(&users)?;
+    let links_vec: Vec<Value> = edges
+        .iter()
+        .map(|(s, t)| serde_json::json!({"source": s, "target": t}))
+        .collect();
+    let edges_json = js_json_safe(&links_vec)?;
     let node_count = users.len();
     let edge_count = edges.len();
     let mut html = String::new();
@@ -164,27 +162,147 @@ pub fn export_html_map(db: &Db, limit: usize) -> Result<String> {
     html.push_str(&edges_json);
     html.push_str(";");
     html.push_str(r##"
-const canvas=document.getElementById('graph');const ctx=canvas.getContext('2d');
-let w,h,dpr=window.devicePixelRatio||1; let ox=0,oy=0,scale=1,drag=null,pan=null;
-function resize(){w=canvas.clientWidth;h=canvas.clientHeight;canvas.width=w*dpr;canvas.height=h*dpr;ctx.setTransform(dpr,0,0,dpr,0,0);} window.addEventListener('resize',resize); resize();
+const canvas=document.getElementById('graph');
+const ctx=canvas.getContext('2d');
+let w=0,h=0,dpr=window.devicePixelRatio||1;
+let ox=0,oy=0,scale=1,drag=null,pan=null;
 const byId=new Map(nodes.map(n=>[(n.id||'').toLowerCase(),n]));
-for(const n of nodes){n.x=(Math.random()-0.5)*800; n.y=(Math.random()-0.5)*800; n.vx=0; n.vy=0;}
+for(let i=0;i<nodes.length;i++){
+  const n=nodes[i], a=i*2.399963229728653, r=Math.sqrt(i+1)*38;
+  n.x=Math.cos(a)*r; n.y=Math.sin(a)*r; n.vx=0; n.vy=0; n._cx=0; n._cy=0;
+}
 const L=links.map(l=>({s:byId.get((l.source||'').toLowerCase()), t:byId.get((l.target||'').toLowerCase())})).filter(l=>l.s&&l.t);
-function tick(){for(let i=0;i<nodes.length;i++){for(let j=i+1;j<nodes.length;j++){let a=nodes[i],b=nodes[j];let dx=a.x-b.x,dy=a.y-b.y;let d2=dx*dx+dy*dy+0.01;let f=1200/d2; a.vx+=dx*f; a.vy+=dy*f; b.vx-=dx*f; b.vy-=dy*f;}}}
- for(const l of L){let dx=l.t.x-l.s.x,dy=l.t.y-l.s.y;let d=Math.sqrt(dx*dx+dy*dy)+0.01;let f=(d-90)*0.003; let fx=dx/d*f,fy=dy/d*f; l.s.vx+=fx; l.s.vy+=fy; l.t.vx-=fx; l.t.vy-=fy;}
- for(const n of nodes){n.vx*=0.85; n.vy*=0.85; n.x+=n.vx; n.y+=n.vy; if(drag===n){n.vx=0;n.vy=0;}} }
-function draw(){ctx.save(); ctx.clearRect(0,0,w,h); ctx.translate(w/2+ox,h/2+oy); ctx.scale(scale,scale);
- ctx.strokeStyle='rgba(130,160,255,0.25)'; ctx.lineWidth=1; for(const l of L){ctx.beginPath(); ctx.moveTo(l.s.x,l.s.y); ctx.lineTo(l.t.x,l.t.y); ctx.stroke();}
- for(const n of nodes){const r=Math.max(3,Math.min(12,3+Math.log10((n.xp||1)+1))); ctx.fillStyle=n.crawled?'#7cf2a6':'#7aa2ff'; ctx.beginPath(); ctx.arc(n.x,n.y,r,0,Math.PI*2); ctx.fill();}
- ctx.fillStyle='#e7ecff'; ctx.font='10px system-ui'; for(const n of nodes){ if(scale<0.7 && !n.crawled) continue; ctx.fillText(n.label||n.id, n.x+8, n.y+3);} ctx.restore();}
-function frame(){for(let i=0;i<2;i++) tick(); draw(); requestAnimationFrame(frame);} frame();
+const CELL=140, CELL2=CELL*CELL;
+const grid=new Map();
+function tick(a){
+  grid.clear();
+  for(const n of nodes){
+    n._cx=Math.floor(n.x/CELL); n._cy=Math.floor(n.y/CELL);
+    const k=n._cx+','+n._cy; let arr=grid.get(k); if(!arr){arr=[];grid.set(k,arr);} arr.push(n);
+  }
+  for(const n of nodes){
+    let fx=0,fy=0;
+    for(let dx=-1;dx<=1;dx++) for(let dy=-1;dy<=1;dy++){
+      const arr=grid.get((n._cx+dx)+','+(n._cy+dy)); if(!arr) continue;
+      for(const o of arr){
+        if(o===n) continue;
+        const ddx=n.x-o.x, ddy=n.y-o.y, d2=ddx*ddx+ddy*ddy;
+        if(d2>CELL2) continue;
+        const d=Math.sqrt(d2)+0.01;
+        const mag=Math.min(3.5, 900/(d+4));
+        fx+=ddx/d*mag; fy+=ddy/d*mag;
+      }
+    }
+    n.vx+=fx*a; n.vy+=fy*a;
+  }
+  for(const l of L){
+    let dx=l.t.x-l.s.x, dy=l.t.y-l.s.y;
+    const d=Math.sqrt(dx*dx+dy*dy)+0.01;
+    const f=(d-110)*0.0035*a;
+    const fx=dx/d*f, fy=dy/d*f;
+    l.s.vx+=fx; l.s.vy+=fy; l.t.vx-=fx; l.t.vy-=fy;
+  }
+  for(const n of nodes){
+    n.vx=(n.vx - n.x*0.00035)*0.86;
+    n.vy=(n.vy - n.y*0.00035)*0.86;
+    if(drag===n){ n.vx=0; n.vy=0; continue; }
+    n.x+=n.vx*a; n.y+=n.vy*a;
+  }
+}
+function draw(){
+  ctx.save();
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.clearRect(0,0,w,h);
+  ctx.translate(w/2+ox,h/2+oy);
+  ctx.scale(scale,scale);
+  ctx.beginPath();
+  for(const l of L){ ctx.moveTo(l.s.x,l.s.y); ctx.lineTo(l.t.x,l.t.y); }
+  ctx.strokeStyle='rgba(130,160,255,0.25)';
+  ctx.lineWidth=1/scale;
+  ctx.stroke();
+  const crawled=[], fresh=[];
+  for(const n of nodes) (n.crawled?crawled:fresh).push(n);
+  for(const [list,color] of [[fresh,'#7aa2ff'],[crawled,'#7cf2a6']]){
+    if(!list.length) continue;
+    ctx.beginPath();
+    for(const n of list){
+      const r=Math.max(3,Math.min(12,3+Math.log10((n.xp||1)+1)));
+      ctx.moveTo(n.x+r,n.y);
+      ctx.arc(n.x,n.y,r,0,Math.PI*2);
+    }
+    ctx.fillStyle=color;
+    ctx.fill();
+  }
+  if(scale>=0.6){
+    ctx.fillStyle='#e7ecff';
+    ctx.font='10px system-ui';
+    const maxLabels=nodes.length>2500?1500:nodes.length;
+    for(let i=0;i<maxLabels;i++){
+      const n=nodes[i];
+      if(scale<0.8 && !n.crawled) continue;
+      ctx.fillText(n.label||n.id, n.x+8, n.y+3);
+    }
+  }
+  ctx.restore();
+}
+let alpha=1, simRunning=false, lastT=0;
+function frame(t){
+  if(!simRunning) return;
+  const dt=Math.min(2,(t-lastT)/16.67)||1; lastT=t;
+  tick(alpha*dt);
+  draw();
+  alpha*=0.985;
+  if(alpha>0.02){ requestAnimationFrame(frame); }
+  else { simRunning=false; }
+}
+function startSim(){ if(simRunning) return; simRunning=true; lastT=performance.now(); requestAnimationFrame(frame); }
+function wake(){ if(alpha<0.05) alpha=0.3; if(!simRunning) startSim(); }
+function resize(){
+  w=canvas.clientWidth; h=canvas.clientHeight;
+  canvas.width=Math.max(1,w*dpr); canvas.height=Math.max(1,h*dpr);
+  draw();
+}
+window.addEventListener('resize',resize);
 function toWorld(x,y){return {x:(x-w/2-ox)/scale, y:(y-h/2-oy)/scale};}
-function pick(x,y){let p=toWorld(x,y); for(let i=nodes.length-1;i>=0;i--){let n=nodes[i]; let dx=p.x-n.x,dy=p.y-n.y; if(dx*dx+dy*dy<120) return n;} return null;}
-canvas.addEventListener('mousedown',e=>{const r=canvas.getBoundingClientRect(); const x=e.clientX-r.left,y=e.clientY-r.top; let n=pick(x,y); if(n){drag=n;} else {pan={x:e.clientX,y:e.clientY,ox,oy};}});
-window.addEventListener('mousemove',e=>{if(drag){const r=canvas.getBoundingClientRect(); const p=toWorld(e.clientX-r.left,e.clientY-r.top); drag.x=p.x; drag.y=p.y;} else if(pan){ox=pan.ox+(e.clientX-pan.x); oy=pan.oy+(e.clientY-pan.y);}});
-window.addEventListener('mouseup',()=>{drag=null; pan=null;});
-canvas.addEventListener('wheel',e=>{e.preventDefault(); const k=Math.exp(-e.deltaY*0.001); scale=Math.max(0.1, Math.min(5, scale*k));},{passive:false});
+function pick(x,y){
+  let p=toWorld(x,y);
+  for(let i=nodes.length-1;i>=0;i--){
+    let n=nodes[i], dx=p.x-n.x, dy=p.y-n.y;
+    if(dx*dx+dy*dy<120) return n;
+  }
+  return null;
+}
+canvas.addEventListener('mousedown',e=>{
+  const r=canvas.getBoundingClientRect();
+  const x=e.clientX-r.left, y=e.clientY-r.top;
+  const n=pick(x,y);
+  if(n){ drag=n; wake(); } else { pan={x:e.clientX,y:e.clientY,ox,oy}; }
+});
+window.addEventListener('mousemove',e=>{
+  if(drag){
+    const r=canvas.getBoundingClientRect();
+    const p=toWorld(e.clientX-r.left,e.clientY-r.top);
+    drag.x=p.x; drag.y=p.y; if(!simRunning) draw();
+  } else if(pan){
+    ox=pan.ox+(e.clientX-pan.x); oy=pan.oy+(e.clientY-pan.y);
+    if(!simRunning) draw();
+  }
+});
+window.addEventListener('mouseup',()=>{drag=null; pan=null; if(alpha<0.05){alpha=0.25; startSim();}});
+canvas.addEventListener('wheel',e=>{
+  e.preventDefault();
+  const k=Math.exp(-e.deltaY*0.001);
+  scale=Math.max(0.05,Math.min(8,scale*k));
+  if(!simRunning) draw();
+},{passive:false});
+resize();
+startSim();
 "##);
     html.push_str("</script></body></html>");
     Ok(html)
+}
+
+fn js_json_safe<T: serde::Serialize>(v: &T) -> Result<String> {
+    // Prevent a value containing `</script>` from terminating the inline script.
+    Ok(serde_json::to_string(v)?.replace('<', "\\u003c"))
 }

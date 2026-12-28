@@ -1,10 +1,11 @@
 use anyhow::{anyhow, Result};
-use rand::seq::SliceRandom;
+use rand::Rng;
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 
+use crate::config::Settings;
 use crate::duolingo::{backoff_ms, DuolingoClient};
 use crate::model::{Friend, Profile};
 use crate::state::AppState;
@@ -14,6 +15,7 @@ struct QueueItem {
     username: String,
     depth: u32,
     user_id_hint: Option<String>,
+    retries: u32,
 }
 
 pub async fn run_crawl(state: AppState, resume: bool) -> Result<()> {
@@ -33,35 +35,49 @@ pub async fn run_crawl(state: AppState, resume: bool) -> Result<()> {
             visited = v.into_iter().map(|s| s.to_lowercase()).collect();
             for (u, d) in q {
                 let k = u.to_lowercase();
-                if visited.contains(&k) || !queued.insert(k) { continue; }
-                queue.push_back(QueueItem { username: u, depth: d, user_id_hint: None });
+                if visited.contains(&k) || !queued.insert(k) {
+                    continue;
+                }
+                queue.push_back(QueueItem { username: u, depth: d, user_id_hint: None, retries: 0 });
             }
             crawled_count = cc;
-            state.log("info", format!("Resuming crawl from checkpoint (start=@{}, visited={}, queue={})", start_u, visited.len(), queue.len())).await;
+            state.log("info", format!(
+                "Resuming crawl from checkpoint (start=@{}, visited={}, queue={})",
+                start_u, visited.len(), queue.len()
+            )).await;
         } else {
             state.log("warn", "No checkpoint found; starting fresh").await;
             let k = start.to_lowercase();
             queued.insert(k);
-            queue.push_back(QueueItem { username: start.clone(), depth: 0, user_id_hint: None });
+            queue.push_back(QueueItem { username: start.clone(), depth: 0, user_id_hint: None, retries: 0 });
         }
     } else {
         state.0.db.clear_checkpoint()?;
         let k = start.to_lowercase();
         queued.insert(k);
-        queue.push_back(QueueItem { username: start.clone(), depth: 0, user_id_hint: None });
-        state.log("info", format!("Starting crawl at @{} (depth={:?}, max_profiles={:?}, workers={})", start, settings.max_depth, settings.max_profiles, settings.workers)).await;
+        queue.push_back(QueueItem { username: start.clone(), depth: 0, user_id_hint: None, retries: 0 });
+        state.log("info", format!(
+            "Starting crawl at @{} (depth={:?}, max_profiles={:?}, workers={})",
+            start, settings.max_depth, settings.max_profiles, settings.workers
+        )).await;
     }
 
     state.0.runtime.crawled_this_run.store(crawled_count, Ordering::Relaxed);
 
-    let client = crate::duolingo::DuolingoClient::new(&settings.jwt_token).unwrap_or_else(|_| state.0.http.clone());
+    let client = DuolingoClient::new(&settings.jwt_token).unwrap_or_else(|_| state.0.http.clone());
     let mut joinset: JoinSet<Result<CrawlOutcome>> = JoinSet::new();
+    let mut last_checkpoint = Instant::now();
+    let mut last_checkpoint_count = crawled_count;
+    let checkpoint_interval = Duration::from_secs(5);
+    let checkpoint_profiles = 200u64;
 
     // main scheduler loop
     loop {
         if state.0.runtime.stop_requested.load(Ordering::Relaxed) {
             break;
         }
+
+        let mut limit_reached = false;
 
         // fill workers
         while joinset.len() < settings.workers {
@@ -73,12 +89,12 @@ pub async fn run_crawl(state: AppState, resume: bool) -> Result<()> {
                 // stop conditions
                 if let Some(max_depth) = settings.max_depth {
                     if item.depth > max_depth {
-                        // depth limit reached: do not crawl, but keep in queue? no, just drop
                         continue;
                     }
                 }
                 if let Some(max_profiles) = settings.max_profiles {
                     if crawled_count + (joinset.len() as u64) >= max_profiles {
+                        limit_reached = true;
                         break;
                     }
                 }
@@ -87,8 +103,7 @@ pub async fn run_crawl(state: AppState, resume: bool) -> Result<()> {
                 if settings.skip_scanned {
                     if let Ok(Some(cached)) = state.0.db.get_cached_user_for_skip(&item.username) {
                         visited.insert(key.clone());
-                        // expand neighbors from cached edges without network
-                        enqueue_neighbors(&settings, &mut queue, &mut queued, &visited, item.depth, &cached.followers, &cached.following);
+                        enqueue_cached(&settings, &mut queue, &mut queued, &visited, item.depth, &cached.followers, &cached.following);
                         state.log("info", format!("skip scanned @{} (depth {})", cached.username, item.depth)).await;
                         continue;
                     }
@@ -109,8 +124,7 @@ pub async fn run_crawl(state: AppState, resume: bool) -> Result<()> {
         }
 
         if joinset.is_empty() {
-            // maybe finished
-            if queue.is_empty() {
+            if queue.is_empty() || limit_reached {
                 break;
             } else {
                 // nothing to schedule but queue not empty (e.g. all skipped/filtered) - loop again
@@ -119,81 +133,60 @@ pub async fn run_crawl(state: AppState, resume: bool) -> Result<()> {
             }
         }
 
-        // wait for one task
-        let Some(res) = joinset.join_next().await else { break; };
-        state.0.runtime.in_flight.fetch_sub(1, Ordering::Relaxed);
-        match res {
-            Ok(Ok(outcome)) => {
-                if let Some(profile) = outcome.profile {
-                    crawled_count += 1;
-                    state.0.runtime.crawled_this_run.store(crawled_count, Ordering::Relaxed);
-                    state.0.runtime.current_depth.store(outcome.depth as u64, Ordering::Relaxed);
-                    *state.0.runtime.last_user.write().await = profile.username.clone();
-
-                    // persist
-                    if let Err(e) = state.0.db.save_crawl_result(&profile, &outcome.followers, &outcome.following, outcome.depth) {
-                        state.log("error", format!("DB save error for @{}: {}", profile.username, e)).await;
-                    }
-                    if let Some(err) = &outcome.error {
-                        state.log("warn", format!("@{} social fetch issue: {} (profile saved; check JWT/token permissions)", profile.username, err)).await;
-                    }
-                    // enqueue neighbors
-                    let f_names: Vec<String> = outcome.followers.iter().map(|f| f.username.clone()).collect();
-                    let g_names: Vec<String> = outcome.following.iter().map(|f| f.username.clone()).collect();
-                    enqueue_neighbors(&settings, &mut queue, &mut queued, &visited, outcome.depth, &f_names, &g_names);
-
-                    state.log("info", format!(
-                        "crawled @{} (depth {}, +{} followers, +{} following, queue={})",
-                        profile.username, outcome.depth, outcome.followers.len(), outcome.following.len(), queue.len()
-                    )).await;
-
-                    // periodic checkpoint
-                    if crawled_count % 10 == 0 {
-                        save_checkpoint(&state, &settings.start_username, &visited, &queue, crawled_count).await;
-                    }
-                    maybe_discord_progress(&state, crawled_count).await;
-                } else if let Some(err) = &outcome.error {
-                    state.log("warn", format!("@{}: {}", outcome.username, err)).await;
-                    // if not found or unauthorized, just continue; on rate limit we requeue once
-                    if outcome.rate_limited {
-                        // requeue with small backoff marker by pushing front eventually
-                        let k = outcome.username.to_lowercase();
-                        visited.remove(&k);
-                        if queued.insert(k) {
-                            queue.push_front(QueueItem { username: outcome.username.clone(), depth: outcome.depth, user_id_hint: outcome.user_id.clone() });
-                        }
-                        backoff_ms(500, outcome.attempt).await;
-                    }
-                }
-            }
-            Ok(Err(e)) => {
-                state.log("error", format!("Task error: {:#}", e)).await;
-            }
-            Err(e) => {
-                state.log("error", format!("Join error: {}", e)).await;
+        // Wait for one task, then drain any other tasks that already completed so
+        // their DB writes can be batched into one transaction.
+        let Some(first) = joinset.join_next().await else { break };
+        let mut completed: Vec<Result<CrawlOutcome>> = Vec::new();
+        let mut handled = 1u64;
+        match first {
+            Ok(r) => completed.push(r),
+            Err(e) => state.log("error", format!("Join error: {}", e)).await,
+        }
+        while let Some(res) = joinset.try_join_next() {
+            handled += 1;
+            match res {
+                Ok(r) => completed.push(r),
+                Err(e) => state.log("error", format!("Join error: {}", e)).await,
             }
         }
+        state.0.runtime.in_flight.fetch_sub(handled, Ordering::Relaxed);
 
-        // periodic checkpoint by time/loop
-        if crawled_count % 10 != 0 && joinset.is_empty() {
+        process_outcomes(
+            &state,
+            &settings,
+            completed,
+            &mut queue,
+            &mut queued,
+            &mut crawled_count,
+            &mut visited,
+        ).await;
+
+        let profile_boundary = crawled_count != last_checkpoint_count && crawled_count % checkpoint_profiles == 0;
+        if profile_boundary || last_checkpoint.elapsed() >= checkpoint_interval {
             save_checkpoint(&state, &settings.start_username, &visited, &queue, crawled_count).await;
+            last_checkpoint = Instant::now();
+            last_checkpoint_count = crawled_count;
         }
     }
 
-    // drain remaining (on stop)
+    // drain remaining (on stop / max_profiles)
+    let mut drained: Vec<Result<CrawlOutcome>> = Vec::new();
     while let Some(res) = joinset.join_next().await {
         state.0.runtime.in_flight.fetch_sub(1, Ordering::Relaxed);
-        if let Ok(Ok(outcome)) = res {
-            if let Some(profile) = outcome.profile {
-                crawled_count += 1;
-                let _ = state.0.db.save_crawl_result(&profile, &outcome.followers, &outcome.following, outcome.depth);
-                let f_names: Vec<String> = outcome.followers.iter().map(|f| f.username.clone()).collect();
-                let g_names: Vec<String> = outcome.following.iter().map(|f| f.username.clone()).collect();
-                let settings = state.settings().await;
-                enqueue_neighbors(&settings, &mut queue, &mut queued, &visited, outcome.depth, &f_names, &g_names);
-            }
+        match res {
+            Ok(r) => drained.push(r),
+            Err(e) => state.log("error", format!("Join error: {}", e)).await,
         }
     }
+    process_outcomes(
+        &state,
+        &settings,
+        drained,
+        &mut queue,
+        &mut queued,
+        &mut crawled_count,
+        &mut visited,
+    ).await;
 
     save_checkpoint(&state, &settings.start_username, &visited, &queue, crawled_count).await;
     if queue.is_empty() {
@@ -203,6 +196,99 @@ pub async fn run_crawl(state: AppState, resume: bool) -> Result<()> {
         state.log("info", format!("Crawl paused/stopped. queue={} visited={}", queue.len(), visited.len())).await;
     }
     Ok(())
+}
+
+async fn process_outcomes(
+    state: &AppState,
+    settings: &Settings,
+    outcomes: Vec<Result<CrawlOutcome>>,
+    queue: &mut VecDeque<QueueItem>,
+    queued: &mut HashSet<String>,
+    crawled_count: &mut u64,
+    visited: &mut HashSet<String>,
+) {
+    {
+        let batch: Vec<(&Profile, &[Friend], &[Friend], u32, bool)> = outcomes
+            .iter()
+            .filter_map(|r| r.as_ref().ok())
+            .filter_map(|o| o.profile.as_ref().map(|p| (
+                p,
+                o.followers.as_slice(),
+                o.following.as_slice(),
+                o.depth,
+                o.error.is_none(),
+            )))
+            .collect();
+        if !batch.is_empty() {
+            if let Err(e) = state.0.db.save_crawl_batch_refs_with_flags(&batch) {
+                state.log("error", format!("DB save error for batch of {}: {}", batch.len(), e)).await;
+            }
+        }
+    }
+
+    for outcome_res in outcomes {
+        let outcome = match outcome_res {
+            Ok(o) => o,
+            Err(e) => {
+                state.log("error", format!("Task error: {:#}", e)).await;
+                continue;
+            }
+        };
+
+        if let Some(profile) = outcome.profile {
+            *crawled_count += 1;
+            state.0.runtime.crawled_this_run.store(*crawled_count, Ordering::Relaxed);
+            state.0.runtime.current_depth.store(outcome.depth as u64, Ordering::Relaxed);
+            *state.0.runtime.last_user.write().await = profile.username.clone();
+
+            if let Some(err) = &outcome.error {
+                state.log("warn", format!(
+                    "@{} social fetch issue: {} (saved uncrawled for retry; check JWT/token permissions)",
+                    profile.username, err
+                )).await;
+            }
+
+            let include_followers = settings.crawl_direction == "both" || settings.crawl_direction == "followers";
+            let include_following = settings.crawl_direction == "both" || settings.crawl_direction == "following";
+            if include_followers {
+                for f in &outcome.followers {
+                    enqueue_neighbor(settings, queue, queued, visited, outcome.depth, &f.username, f.user_id.as_deref());
+                }
+            }
+            if include_following {
+                for f in &outcome.following {
+                    enqueue_neighbor(settings, queue, queued, visited, outcome.depth, &f.username, f.user_id.as_deref());
+                }
+            }
+
+            state.log("info", format!(
+                "crawled @{} (depth {}, +{} followers, +{} following, queue={})",
+                profile.username, outcome.depth, outcome.followers.len(), outcome.following.len(), queue.len()
+            )).await;
+
+            maybe_discord_progress(state, *crawled_count).await;
+        } else if let Some(err) = &outcome.error {
+            state.log("warn", format!("@{}: {}", outcome.username, err)).await;
+            if outcome.rate_limited {
+                let k = outcome.username.to_lowercase();
+                let next_retries = outcome.retries.saturating_add(1);
+                if next_retries <= 2 {
+                    visited.remove(&k);
+                    if queued.insert(k) {
+                        queue.push_front(QueueItem {
+                            username: outcome.username.clone(),
+                            depth: outcome.depth,
+                            user_id_hint: outcome.user_id.clone(),
+                            retries: next_retries,
+                        });
+                    }
+                    backoff_ms(500, outcome.attempt.max(1)).await;
+                } else {
+                    state.log("warn", format!("@{}: giving up after repeated rate limits", outcome.username)).await;
+                }
+            }
+        }
+    }
 }
 
 struct CrawlOutcome {
@@ -215,6 +301,26 @@ struct CrawlOutcome {
     error: Option<String>,
     rate_limited: bool,
     attempt: u32,
+    retries: u32,
+}
+
+async fn fetch_social_with_retry(client: &DuolingoClient, followers: bool, uid: &str) -> Result<Vec<Friend>> {
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        let res = if followers {
+            client.fetch_followers(uid).await
+        } else {
+            client.fetch_following(uid).await
+        };
+        match res {
+            Err(e) if e.to_string().contains("rate_limited:429") && attempt < 4 => {
+                backoff_ms(600, attempt).await;
+                continue;
+            }
+            other => return other,
+        }
+    }
 }
 
 async fn crawl_one(state: AppState, client: DuolingoClient, item: QueueItem, direction: String, delay_ms: u64) -> Result<CrawlOutcome> {
@@ -222,55 +328,144 @@ async fn crawl_one(state: AppState, client: DuolingoClient, item: QueueItem, dir
         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
     }
     let username = item.username.clone();
-    let mut attempt = 0u32;
-    let profile_res = loop {
-        attempt += 1;
-        match client.fetch_profile(&username, item.user_id_hint.as_deref()).await {
-            Ok(p) => break Ok(p),
-            Err(e) => {
-                let msg = e.to_string();
-                if msg.contains("rate_limited:429") && attempt < 4 {
-                    backoff_ms(600, attempt).await;
-                    continue;
+    let want_followers = direction == "both" || direction == "followers";
+    let want_following = direction == "both" || direction == "following";
+
+    // When a friend list already gave us the numeric user id, the extra-course
+    // and follower/following endpoints can start immediately alongside the
+    // username lookup instead of waiting for it to finish.
+    let hinted_uid = item
+        .user_id_hint
+        .clone()
+        .filter(|s| !s.trim().is_empty());
+
+    let profile_fut = async {
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            match client.fetch_profile_base(&username, item.user_id_hint.as_deref()).await {
+                Ok(p) => break (Ok(p), attempt),
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("rate_limited:429") && attempt < 4 {
+                        backoff_ms(600, attempt).await;
+                        continue;
+                    }
+                    break (Err(e), attempt);
                 }
-                break Err(e);
             }
         }
     };
+    let hint_uid_ref = hinted_uid.as_deref();
+    let extra_hint_fut = async {
+        match hint_uid_ref {
+            Some(uid) => Some(client.fetch_extra_courses(uid).await),
+            None => None,
+        }
+    };
+    let fo_hint_fut = async {
+        match hint_uid_ref {
+            Some(uid) if want_followers => Some(fetch_social_with_retry(&client, true, uid).await),
+            Some(_) => Some(Ok(vec![])),
+            None => None,
+        }
+    };
+    let fi_hint_fut = async {
+        match hint_uid_ref {
+            Some(uid) if want_following => Some(fetch_social_with_retry(&client, false, uid).await),
+            Some(_) => Some(Ok(vec![])),
+            None => None,
+        }
+    };
+    let ((profile_res, attempt), extra_hint, fo_hint, fi_hint) =
+        tokio::join!(profile_fut, extra_hint_fut, fo_hint_fut, fi_hint_fut);
 
-    let profile = match profile_res {
+    let mut profile = match profile_res {
         Ok(Some(p)) => p,
         Ok(None) => {
-            return Ok(CrawlOutcome { username, depth: item.depth, user_id: item.user_id_hint, profile: None, followers: vec![], following: vec![], error: Some("not found".into()), rate_limited: false, attempt });
+            return Ok(CrawlOutcome {
+                username, depth: item.depth, user_id: item.user_id_hint, profile: None,
+                followers: vec![], following: vec![], error: Some("not found".into()),
+                rate_limited: false, attempt, retries: item.retries,
+            });
         }
         Err(e) => {
             let msg = e.to_string();
             let rate_limited = msg.contains("rate_limited:429");
-            return Ok(CrawlOutcome { username, depth: item.depth, user_id: item.user_id_hint, profile: None, followers: vec![], following: vec![], error: Some(msg), rate_limited, attempt });
+            return Ok(CrawlOutcome {
+                username, depth: item.depth, user_id: item.user_id_hint, profile: None,
+                followers: vec![], following: vec![], error: Some(msg),
+                rate_limited, attempt, retries: item.retries,
+            });
         }
     };
+
+    let uid = profile
+        .user_id
+        .clone()
+        .or_else(|| item.user_id_hint.clone())
+        .unwrap_or_default();
+    let mut extra_res = extra_hint;
+    let mut fo_res = fo_hint;
+    let mut fi_res = fi_hint;
+
+    // If the looked-up profile id differs from the hint, discard the prefetched
+    // responses and fetch them again for the authoritative id.
+    if hinted_uid.as_deref() != Some(uid.as_str()) && !uid.is_empty() {
+        extra_res = None;
+        fo_res = None;
+        fi_res = None;
+    }
 
     let mut followers: Vec<Friend> = Vec::new();
     let mut following: Vec<Friend> = Vec::new();
     let mut social_error: Option<String> = None;
-    let uid = profile.user_id.clone().unwrap_or_default();
     if !uid.is_empty() {
-        let want_followers = direction == "both" || direction == "followers";
-        let want_following = direction == "both" || direction == "following";
-        // fetch concurrently
-        let (fo, fi) = tokio::join!(
-            async { if want_followers { client.fetch_followers(&uid).await } else { Ok(vec![]) } },
-            async { if want_following { client.fetch_following(&uid).await } else { Ok(vec![]) } },
+        let (extra, fo, fi) = tokio::join!(
+            async {
+                match extra_res {
+                    Some(r) => r,
+                    None => client.fetch_extra_courses(&uid).await,
+                }
+            },
+            async {
+                match fo_res {
+                    Some(r) => r,
+                    None => if want_followers { fetch_social_with_retry(&client, true, &uid).await } else { Ok(vec![]) },
+                }
+            },
+            async {
+                match fi_res {
+                    Some(r) => r,
+                    None => if want_following { fetch_social_with_retry(&client, false, &uid).await } else { Ok(vec![]) },
+                }
+            },
         );
+        if let Ok(extra) = extra {
+            DuolingoClient::apply_extra_courses(&mut profile, extra);
+        }
         let mut errs = Vec::new();
         match fo { Ok(v) => followers = v, Err(e) => errs.push(format!("followers: {}", e)) }
         match fi { Ok(v) => following = v, Err(e) => errs.push(format!("following: {}", e)) }
-        if !errs.is_empty() { social_error = Some(errs.join("; ")); }
+        if !errs.is_empty() {
+            social_error = Some(errs.join("; "));
+        }
     } else {
         state.log("warn", format!("@{} has no user_id; skipping social lists", profile.username)).await;
     }
 
-    Ok(CrawlOutcome { username: profile.username.clone(), depth: item.depth, user_id: profile.user_id.clone(), profile: Some(profile), followers, following, error: social_error, rate_limited: false, attempt })
+    Ok(CrawlOutcome {
+        username: profile.username.clone(),
+        depth: item.depth,
+        user_id: profile.user_id.clone(),
+        profile: Some(profile),
+        followers,
+        following,
+        error: social_error,
+        rate_limited: false,
+        attempt,
+        retries: item.retries,
+    })
 }
 
 fn next_item(queue: &mut VecDeque<QueueItem>, queued: &mut HashSet<String>, order: &str) -> Option<QueueItem> {
@@ -278,10 +473,7 @@ fn next_item(queue: &mut VecDeque<QueueItem>, queued: &mut HashSet<String>, orde
         "dfs" => queue.pop_back(),
         "random" => {
             if queue.is_empty() { return None; }
-            let idx = {
-                let mut rng = rand::thread_rng();
-                (0..queue.len()).collect::<Vec<_>>().choose(&mut rng).copied().unwrap_or(0)
-            };
+            let idx = rand::thread_rng().gen_range(0..queue.len());
             queue.remove(idx)
         }
         // bfs and fifo both pop_front; queue is naturally BFS when we append
@@ -293,22 +485,50 @@ fn next_item(queue: &mut VecDeque<QueueItem>, queued: &mut HashSet<String>, orde
     item
 }
 
-fn enqueue_neighbors(settings: &crate::config::Settings, queue: &mut VecDeque<QueueItem>, queued: &mut HashSet<String>, visited: &HashSet<String>, depth: u32, followers: &[String], following: &[String]) {
+fn enqueue_neighbor(
+    settings: &Settings,
+    queue: &mut VecDeque<QueueItem>,
+    queued: &mut HashSet<String>,
+    visited: &HashSet<String>,
+    depth: u32,
+    name: &str,
+    user_id: Option<&str>,
+) {
     let next_depth = depth + 1;
     if let Some(max_depth) = settings.max_depth {
         if next_depth > max_depth { return; }
     }
-    let mut push = |name: &String| {
-        let k = name.to_lowercase();
-        if visited.contains(&k) { return; }
-        if !queued.insert(k) { return; }
-        queue.push_back(QueueItem { username: name.clone(), depth: next_depth, user_id_hint: None });
-    };
-    if settings.crawl_direction == "both" || settings.crawl_direction == "followers" {
-        for n in followers { push(n); }
+    let k = name.to_lowercase();
+    if visited.contains(&k) { return; }
+    if !queued.insert(k) { return; }
+    queue.push_back(QueueItem {
+        username: name.to_string(),
+        depth: next_depth,
+        user_id_hint: user_id.map(|s| s.to_string()),
+        retries: 0,
+    });
+}
+
+fn enqueue_cached(
+    settings: &Settings,
+    queue: &mut VecDeque<QueueItem>,
+    queued: &mut HashSet<String>,
+    visited: &HashSet<String>,
+    depth: u32,
+    followers: &[String],
+    following: &[String],
+) {
+    let include_followers = settings.crawl_direction == "both" || settings.crawl_direction == "followers";
+    let include_following = settings.crawl_direction == "both" || settings.crawl_direction == "following";
+    if include_followers {
+        for n in followers {
+            enqueue_neighbor(settings, queue, queued, visited, depth, n, None);
+        }
     }
-    if settings.crawl_direction == "both" || settings.crawl_direction == "following" {
-        for n in following { push(n); }
+    if include_following {
+        for n in following {
+            enqueue_neighbor(settings, queue, queued, visited, depth, n, None);
+        }
     }
 }
 
@@ -326,6 +546,14 @@ async fn maybe_discord_progress(state: &AppState, crawled_count: u64) {
     let step = settings.discord_periodic_profiles.max(1);
     if crawled_count == 0 || crawled_count % step != 0 { return; }
     let stats = state.0.db.stats().unwrap_or_default();
-    let msg = format!("Progress: crawled {} profiles this run | DB users={} edges={} crawled={}", crawled_count, stats.users, stats.edges, stats.crawled);
-    let _ = crate::discord::send_webhook(&settings.discord_webhook_url, &msg).await;
+    let msg = format!(
+        "Progress: crawled {} profiles this run | DB users={} edges={} crawled={}",
+        crawled_count, stats.users, stats.edges, stats.crawled
+    );
+    let url = settings.discord_webhook_url.clone();
+    tokio::spawn(async move {
+        if let Err(e) = crate::discord::send_webhook(&url, &msg).await {
+            tracing::warn!("Discord progress webhook failed: {}", e);
+        }
+    });
 }

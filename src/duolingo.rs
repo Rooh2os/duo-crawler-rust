@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 use rand::Rng;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::time::Duration;
 
 use crate::model::{Course, Friend, Profile};
@@ -30,6 +30,7 @@ impl DuolingoClient {
         let http = reqwest::Client::builder()
             .default_headers(headers)
             .pool_max_idle_per_host(64)
+            .tcp_nodelay(true)
             .tcp_keepalive(Duration::from_secs(30))
             .timeout(Duration::from_secs(15))
             .gzip(true)
@@ -44,7 +45,10 @@ impl DuolingoClient {
         true
     }
 
-    pub async fn fetch_profile(&self, username: &str, user_id_hint: Option<&str>) -> Result<Option<Profile>> {
+    /// Fetch the base profile only (no extra course lookup).
+    /// Keeping this separate lets the crawler run the extra-course and
+    /// follower/following requests concurrently after the profile resolves.
+    pub async fn fetch_profile_base(&self, username: &str, user_id_hint: Option<&str>) -> Result<Option<Profile>> {
         // Do not pass a restrictive `fields=` list: Duolingo returns empty results for some field combos.
         let url = format!(
             "https://www.duolingo.com/2017-06-30/users?username={}",
@@ -63,15 +67,28 @@ impl DuolingoClient {
             return Ok(None);
         };
         let uid = user.get("id").and_then(as_id_string).or_else(|| user_id_hint.map(|s| s.to_string()));
-        let mut profile = parse_profile(user, username, uid.clone());
+        Ok(Some(parse_profile(user, username, uid)))
+    }
 
-        // Enrich with v2 course data (includes chess/math/music) when we know user id
-        if let Some(uid) = uid.as_deref() {
-            if let Ok(v2) = self.fetch_v2_courses(uid).await {
+    /// Fetch profile including extra (non-language) courses, used by the lookup API.
+    pub async fn fetch_profile(&self, username: &str, user_id_hint: Option<&str>) -> Result<Option<Profile>> {
+        let Some(mut profile) = self.fetch_profile_base(username, user_id_hint).await? else {
+            return Ok(None);
+        };
+        if let Some(uid) = profile.user_id.clone() {
+            if let Ok(v2) = self.fetch_v2_courses(&uid).await {
                 merge_courses(&mut profile, v2);
             }
         }
         Ok(Some(profile))
+    }
+
+    pub async fn fetch_extra_courses(&self, user_id: &str) -> Result<Vec<Course>> {
+        self.fetch_v2_courses(user_id).await
+    }
+
+    pub fn apply_extra_courses(profile: &mut Profile, extra: Vec<Course>) {
+        merge_courses(profile, extra);
     }
 
     async fn fetch_v2_courses(&self, user_id: &str) -> Result<Vec<Course>> {
@@ -98,30 +115,30 @@ impl DuolingoClient {
     }
 
     async fn fetch_social(&self, user_id: &str, followers: bool) -> Result<Vec<Friend>> {
-        // The v2 social endpoints are paginated in some cases; we fetch a generous page
-        // and also follow nextCursor if present.
+        // kind is "followers" or "following"
+        // Try the modern friends endpoints first (matches Duolingo web), then legacy fallback.
         let kind = if followers { "followers" } else { "following" };
-        let candidate_urls = vec![
+        let candidate_urls = [
             format!("https://www.duolingo.com/2023-05-23/friends/users/{}/{}?pageSize=500", user_id, kind),
             format!("https://www.duolingo.com/2017-06-30/friends/users/{}/{}?pageSize=500&viewerId={}", user_id, kind, user_id),
             format!("https://www.duolingo.com/2017-06-30/users/{}/{}?pageSize=500", user_id, kind),
         ];
         let mut last_status: Option<u16> = None;
-        let mut auth_rejected = false;
 
         for base in candidate_urls {
             let mut out: Vec<Friend> = Vec::new();
-            let mut page: Option<String> = None;
-            let mut ok_any = false;
-            for _ in 0..20 {
+            let mut cursor: Option<String> = None;
+            let mut seen_cursors: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut recognized_any = false;
+
+            for _ in 0..50 {
                 let mut url = base.clone();
-                if let Some(p) = &page {
-                    if p.starts_with("http") {
-                        url = p.clone();
-                    } else if url.contains('?') {
-                        url.push_str(&format!("&page={}", urlencoding::encode(p)));
+                if let Some(c) = &cursor {
+                    if c.starts_with("http://") || c.starts_with("https://") {
+                        url = c.clone();
                     } else {
-                        url.push_str(&format!("?page={}", urlencoding::encode(p)));
+                        url.push_str("&cursor=");
+                        url.push_str(&urlencoding::encode(c));
                     }
                 }
                 let resp = match self.http.get(&url).send().await {
@@ -133,8 +150,8 @@ impl DuolingoClient {
                     return Err(anyhow!("rate_limited:429"));
                 }
                 if resp.status() == reqwest::StatusCode::UNAUTHORIZED || resp.status() == reqwest::StatusCode::FORBIDDEN {
-                    auth_rejected = true;
-                    break;
+                    // Authentication is per-session, so other endpoint shapes will reject too.
+                    return Err(anyhow!("social_auth_rejected:{}:http{}", kind, last_status.unwrap_or(0)));
                 }
                 if !resp.status().is_success() {
                     break;
@@ -143,15 +160,18 @@ impl DuolingoClient {
                     Ok(v) => v,
                     Err(_) => break,
                 };
-                ok_any = true;
-                let (items, next) = extract_social_page(&body, kind);
+                let (items, next, recognized) = extract_social_page(&body, kind);
+                if !recognized {
+                    break;
+                }
+                recognized_any = true;
                 for it in items {
                     if let Some(f) = parse_friend(&it) {
                         out.push(f);
                     }
                 }
                 match next {
-                    Some(n) if !n.is_empty() => page = Some(n),
+                    Some(n) if seen_cursors.insert(n.clone()) => cursor = Some(n),
                     _ => break,
                 }
             }
@@ -160,18 +180,13 @@ impl DuolingoClient {
                 out.retain(|f| seen.insert(f.username.to_lowercase()));
                 return Ok(out);
             }
-            if ok_any && !auth_rejected {
-                // This endpoint shape responded OK but returned no users; try next endpoint shape.
-                continue;
+            if recognized_any {
+                // A valid successful response that is genuinely empty: no need to hit other URLs.
+                return Ok(out);
             }
         }
 
-        if auth_rejected {
-            anyhow::bail!("social_auth_rejected:{}:http{}", kind, last_status.unwrap_or(0));
-        }
-        // no data found from any endpoint; could genuinely be empty
-        let _ = last_status;
-        Ok(vec![])
+        anyhow::bail!("social_fetch_failed:{}:http{}", kind, last_status.unwrap_or(0))
     }
 }
 
@@ -206,8 +221,29 @@ fn parse_profile(user: &Value, fallback_username: &str, user_id: Option<String>)
         has_plus,
         picture,
         courses,
-        raw: user.clone(),
+        raw: compact_raw(user),
     }
+}
+
+/// Keep only useful profile fields. Duolingo's authenticated user payload includes
+/// multi-megabyte experiment/config blobs that are useless to store or return.
+pub(crate) fn compact_raw(user: &Value) -> Value {
+    const KEEP: &[&str] = &[
+        "id", "username", "name", "bio", "totalXp", "streak", "streakData",
+        "learningLanguage", "fromLanguage", "hasPlus", "hasSuper", "hasSubscription",
+        "picture", "courses", "creationDate", "currentCourseId", "profileCountry",
+        "motivation", "betaStatus",
+    ];
+    let Some(obj) = user.as_object() else {
+        return Value::Null;
+    };
+    let mut out = Map::new();
+    for key in KEEP {
+        if let Some(v) = obj.get(*key) {
+            out.insert((*key).to_string(), v.clone());
+        }
+    }
+    Value::Object(out)
 }
 
 fn extract_streak(user: &Value) -> i64 {
@@ -260,23 +296,49 @@ fn normalize_picture(p: &str) -> String {
     p.to_string()
 }
 
-fn extract_social_page(body: &Value, kind: &str) -> (Vec<Value>, Option<String>) {
-    // Handle several shapes:
-    // 1) { followers: [ {username,...}, ... ] }  or following
-    // 2) { users: [...] }
-    // 3) { followers: { users: [...] , nextCursor: .. } }
-    // 4) direct array
-    let mut next: Option<String> = None;
-    let container = body.get(kind).unwrap_or(body);
-    if let Some(obj) = container.as_object() {
-        if let Some(n) = obj.get("nextCursor").and_then(|v| v.as_str()) { next = Some(n.to_string()); }
-        if let Some(n) = obj.get("nextPage").and_then(|v| v.as_str()) { next = Some(n.to_string()); }
-        if let Some(arr) = obj.get("users").and_then(|v| v.as_array()) { return (arr.clone(), next); }
-        if let Some(arr) = obj.get("items").and_then(|v| v.as_array()) { return (arr.clone(), next); }
+fn extract_next_cursor(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    for key in ["cursor", "nextCursor", "nextPage"] {
+        if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+        }
     }
-    if let Some(arr) = container.as_array() { return (arr.clone(), next); }
-    if let Some(arr) = body.get("users").and_then(|v| v.as_array()) { return (arr.clone(), next); }
-    (vec![], next)
+    None
+}
+
+fn extract_social_page(body: &Value, kind: &str) -> (Vec<Value>, Option<String>, bool) {
+    // Shapes:
+    // 1) { followers: { users: [...], cursor: ..., totalUsers: N } }
+    // 2) { followers: [...] } or { users: [...] }
+    // 3) direct array
+    if let Some(section) = body.get(kind) {
+        if let Some(arr) = section.as_array() {
+            return (arr.clone(), None, true);
+        }
+        if let Some(obj) = section.as_object() {
+            let next = extract_next_cursor(obj);
+            if let Some(arr) = obj.get("users").and_then(|v| v.as_array()) {
+                return (arr.clone(), next, true);
+            }
+            if let Some(arr) = obj.get("items").and_then(|v| v.as_array()) {
+                return (arr.clone(), next, true);
+            }
+            if obj.contains_key("users") || obj.contains_key("totalUsers") {
+                return (vec![], next, true);
+            }
+        }
+    }
+    if let Some(arr) = body.as_array() {
+        return (arr.clone(), None, true);
+    }
+    if let Some(obj) = body.as_object() {
+        let next = extract_next_cursor(obj);
+        if let Some(arr) = obj.get("users").and_then(|v| v.as_array()) {
+            return (arr.clone(), next, true);
+        }
+    }
+    (vec![], None, false)
 }
 
 fn parse_friend(v: &Value) -> Option<Friend> {
@@ -299,4 +361,54 @@ pub async fn backoff_ms(base_ms: u64, attempt: u32) {
     let max = (base_ms.max(200) * factor).min(15_000);
     let jitter = rand::thread_rng().gen_range(0..(max / 2 + 1));
     tokio::time::sleep(Duration::from_millis(max / 2 + jitter)).await;
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn extracts_friends_users_cursor() {
+        let body = json!({
+            "followers": {
+                "cursor": "abc",
+                "totalUsers": 3,
+                "users": [{"username": "a"}, {"username": "b"}]
+            }
+        });
+        let (items, next, recognized) = extract_social_page(&body, "followers");
+        assert!(recognized);
+        assert_eq!(items.len(), 2);
+        assert_eq!(next.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn empty_recognized_page_does_not_fall_back() {
+        let body = json!({"followers": {"cursor": null, "totalUsers": 0, "users": []}});
+        let (items, next, recognized) = extract_social_page(&body, "followers");
+        assert!(recognized);
+        assert!(items.is_empty());
+        assert!(next.is_none());
+    }
+
+    #[test]
+    fn unknown_error_shape_not_recognized() {
+        let body = json!({"details": "some error"});
+        let (_, _, recognized) = extract_social_page(&body, "followers");
+        assert!(!recognized);
+    }
+
+    #[test]
+    fn compact_raw_drops_heavy_blobs_and_keeps_core() {
+        let user = json!({
+            "id": 1, "username": "test", "name": "Test", "totalXp": 42,
+            "courses": [{"title": "French"}], "experiments": {"huge": "x".repeat(100000)}
+        });
+        let c = compact_raw(&user);
+        assert!(c.get("experiments").is_none());
+        assert_eq!(c.get("username").and_then(|v| v.as_str()), Some("test"));
+        assert!(c.get("courses").is_some());
+    }
 }

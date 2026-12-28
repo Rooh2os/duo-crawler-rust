@@ -73,25 +73,46 @@ impl Db {
                 visited_json TEXT NOT NULL,
                 queue_json TEXT NOT NULL,
                 crawled_count INTEGER NOT NULL DEFAULT 0,
+                visited_count INTEGER,
+                queue_count INTEGER,
                 updated_at TEXT DEFAULT (datetime('now'))
             );
             CREATE INDEX IF NOT EXISTS idx_users_crawled ON users(crawled);
+            CREATE INDEX IF NOT EXISTS idx_users_crawled_depth ON users(crawled, discovered_depth, username);
             CREATE INDEX IF NOT EXISTS idx_users_user_id ON users(user_id);
+            CREATE INDEX IF NOT EXISTS idx_users_username_nocase ON users(lower(username));
             CREATE INDEX IF NOT EXISTS idx_follows_follower ON follows(follower);
             CREATE INDEX IF NOT EXISTS idx_follows_following ON follows(following);
+            CREATE INDEX IF NOT EXISTS idx_follows_follower_nocase ON follows(lower(follower));
+            CREATE INDEX IF NOT EXISTS idx_follows_following_nocase ON follows(lower(following));
             "#,
         )?;
         // migration safety: add columns if missing (ignore errors)
         let _ = conn.execute("ALTER TABLE users ADD COLUMN discovered_depth INTEGER", []);
         let _ = conn.execute("ALTER TABLE users ADD COLUMN picture TEXT", []);
+        let _ = conn.execute("ALTER TABLE crawl_checkpoint ADD COLUMN visited_count INTEGER", []);
+        let _ = conn.execute("ALTER TABLE crawl_checkpoint ADD COLUMN queue_count INTEGER", []);
+
+        // Schema v2: older versions marked profiles crawled=1 even when the
+        // follower/following fetch silently failed, and skip_scanned then
+        // skipped them forever. Reset completion flags once so those rows are
+        // re-verified, and drop any stale checkpoint built from them.
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version < 2 {
+            conn.execute("UPDATE users SET crawled=0", [])?;
+            conn.execute("DELETE FROM crawl_checkpoint", [])?;
+            conn.execute("PRAGMA user_version=2", [])?;
+        }
         Ok(())
     }
 
     pub fn stats(&self) -> Result<DbStats> {
         let conn = self.conn.lock();
-        let users: u64 = conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
-        let edges: u64 = conn.query_row("SELECT COUNT(*) FROM follows", [], |r| r.get(0))?;
-        let crawled: u64 = conn.query_row("SELECT COUNT(*) FROM users WHERE crawled=1", [], |r| r.get(0))?;
+        let (users, edges, crawled): (u64, u64, u64) = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM users), (SELECT COUNT(*) FROM follows), (SELECT COUNT(*) FROM users WHERE crawled=1)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
         Ok(DbStats { users, edges, crawled })
     }
 
@@ -99,21 +120,39 @@ impl Db {
         let conn = self.conn.lock();
         let row = conn
             .query_row(
-                "SELECT start_username, visited_json, queue_json, updated_at FROM crawl_checkpoint WHERE id=1",
+                "SELECT start_username, visited_count, queue_count, updated_at FROM crawl_checkpoint WHERE id=1",
                 [],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
                         r.get::<_, Option<String>>(3)?,
                     ))
                 },
             )
             .optional()?;
-        if let Some((start_username, visited_json, queue_json, updated_at)) = row {
-            let visited_count = serde_json::from_str::<Vec<String>>(&visited_json).map(|v| v.len()).unwrap_or(0);
-            let queue_count = serde_json::from_str::<Vec<(String, u32)>>(&queue_json).map(|v| v.len()).unwrap_or(0);
+        if let Some((start_username, visited_count, queue_count, updated_at)) = row {
+            // Only read the full JSON blobs for legacy checkpoints that predate the
+            // count columns (avoids loading a huge queue on every UI poll).
+            let visited_count = match visited_count {
+                Some(v) => v as usize,
+                None => conn
+                    .query_row("SELECT visited_json FROM crawl_checkpoint WHERE id=1", [], |r| r.get::<_, String>(0))
+                    .optional()?
+                    .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+                    .map(|v| v.len())
+                    .unwrap_or(0),
+            };
+            let queue_count = match queue_count {
+                Some(v) => v as usize,
+                None => conn
+                    .query_row("SELECT queue_json FROM crawl_checkpoint WHERE id=1", [], |r| r.get::<_, String>(0))
+                    .optional()?
+                    .and_then(|s| serde_json::from_str::<Vec<(String, u32)>>(&s).ok())
+                    .map(|v| v.len())
+                    .unwrap_or(0),
+            };
             Ok(CheckpointInfo { exists: true, start_username, visited_count, queue_count, updated_at })
         } else {
             Ok(CheckpointInfo { exists: false, start_username: String::new(), visited_count: 0, queue_count: 0, updated_at: None })
@@ -139,9 +178,6 @@ impl Db {
         if let Some((start, visited_json, queue_json, crawled_count)) = row {
             let visited: Vec<String> = serde_json::from_str(&visited_json).unwrap_or_default();
             let queue: Vec<(String, u32)> = serde_json::from_str(&queue_json).unwrap_or_default();
-            if queue.is_empty() {
-                return Ok(None);
-            }
             Ok(Some((start, visited, queue, crawled_count)))
         } else {
             Ok(None)
@@ -153,15 +189,17 @@ impl Db {
         let queue_json = serde_json::to_string(queue)?;
         let conn = self.conn.lock();
         conn.execute(
-            r#"INSERT INTO crawl_checkpoint (id, start_username, visited_json, queue_json, crawled_count, updated_at)
-               VALUES (1, ?1, ?2, ?3, ?4, datetime('now'))
+            r#"INSERT INTO crawl_checkpoint (id, start_username, visited_json, queue_json, crawled_count, visited_count, queue_count, updated_at)
+               VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, datetime('now'))
                ON CONFLICT(id) DO UPDATE SET
                  start_username=excluded.start_username,
                  visited_json=excluded.visited_json,
                  queue_json=excluded.queue_json,
                  crawled_count=excluded.crawled_count,
+                 visited_count=excluded.visited_count,
+                 queue_count=excluded.queue_count,
                  updated_at=datetime('now')"#,
-            params![start_username, visited_json, queue_json, crawled_count as i64],
+            params![start_username, visited_json, queue_json, crawled_count as i64, visited.len() as i64, queue.len() as i64],
         )?;
         Ok(())
     }
@@ -212,13 +250,37 @@ impl Db {
         following: &[Friend],
         discovered_depth: u32,
     ) -> Result<()> {
+        self.save_crawl_batch_refs(&[(profile, followers, following, discovered_depth)])
+    }
+
+    /// Save multiple crawl results in one transaction using borrowed inputs.
+    pub fn save_crawl_batch_refs(
+        &self,
+        results: &[(&Profile, &[Friend], &[Friend], u32)],
+    ) -> Result<()> {
+        let flagged: Vec<(&Profile, &[Friend], &[Friend], u32, bool)> = results
+            .iter()
+            .map(|(p, f, g, d)| (*p, *f, *g, *d, true))
+            .collect();
+        self.save_crawl_batch_refs_with_flags(&flagged)
+    }
+
+    /// Same as `save_crawl_batch_refs`, with a per-result `complete` flag. An
+    /// incomplete crawl (e.g. social lists rejected due to auth) is stored but
+    /// left as crawled=0 so a later run retries it instead of skipping it.
+    pub fn save_crawl_batch_refs_with_flags(
+        &self,
+        results: &[(&Profile, &[Friend], &[Friend], u32, bool)],
+    ) -> Result<()> {
+        if results.is_empty() {
+            return Ok(());
+        }
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         {
-            let raw_json = serde_json::to_string(&profile.raw).unwrap_or_else(|_| "{}".into());
-            tx.execute(
+            let mut upsert_profile = tx.prepare(
                 r#"INSERT INTO users (username, user_id, display_name, bio, total_xp, streak, learning_language, has_plus, picture, raw_json, crawled, discovered_depth, updated_at)
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, datetime('now'))
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, datetime('now'))
                    ON CONFLICT(username) DO UPDATE SET
                      user_id=COALESCE(excluded.user_id, users.user_id),
                      display_name=COALESCE(excluded.display_name, users.display_name),
@@ -229,13 +291,34 @@ impl Db {
                      has_plus=excluded.has_plus,
                      picture=COALESCE(excluded.picture, users.picture),
                      raw_json=excluded.raw_json,
-                     crawled=1,
+                     crawled=CASE WHEN excluded.crawled=1 THEN 1 ELSE users.crawled END,
                      discovered_depth=CASE
                         WHEN users.discovered_depth IS NULL THEN excluded.discovered_depth
                         WHEN excluded.discovered_depth < users.discovered_depth THEN excluded.discovered_depth
                         ELSE users.discovered_depth END,
                      updated_at=datetime('now')"#,
-                params![
+            )?;
+            let mut upsert_stub = tx.prepare(
+                r#"INSERT INTO users (username, user_id, display_name, total_xp, picture, crawled, discovered_depth, updated_at)
+                   VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, datetime('now'))
+                   ON CONFLICT(username) DO UPDATE SET
+                     user_id=COALESCE(excluded.user_id, users.user_id),
+                     display_name=COALESCE(excluded.display_name, users.display_name),
+                     total_xp=CASE WHEN excluded.total_xp > 0 THEN excluded.total_xp ELSE users.total_xp END,
+                     picture=COALESCE(excluded.picture, users.picture),
+                     discovered_depth=CASE
+                        WHEN users.discovered_depth IS NULL THEN excluded.discovered_depth
+                        WHEN excluded.discovered_depth < users.discovered_depth THEN excluded.discovered_depth
+                        ELSE users.discovered_depth END,
+                     updated_at=datetime('now')"#,
+            )?;
+            let mut insert_edge = tx.prepare(
+                "INSERT OR IGNORE INTO follows (follower, following) VALUES (?1, ?2)",
+            )?;
+
+            for (profile, followers, following, discovered_depth, complete) in results {
+                let raw_json = serde_json::to_string(&profile.raw).unwrap_or_else(|_| "{}".into());
+                upsert_profile.execute(params![
                     profile.username,
                     profile.user_id,
                     profile.display_name,
@@ -246,120 +329,45 @@ impl Db {
                     profile.has_plus as i64,
                     profile.picture,
                     raw_json,
-                    discovered_depth as i64,
-                ],
-            )?;
-
-            let mut upsert_stub = tx.prepare(
-                r#"INSERT INTO users (username, user_id, display_name, total_xp, picture, crawled, discovered_depth, updated_at)
-                   VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, datetime('now'))
-                   ON CONFLICT(username) DO UPDATE SET
-                     user_id=COALESCE(excluded.user_id, users.user_id),
-                     display_name=COALESCE(excluded.display_name, users.display_name),
-                     total_xp=CASE WHEN excluded.total_xp > 0 THEN excluded.total_xp ELSE users.total_xp END,
-                     picture=COALESCE(excluded.picture, users.picture),
-                     discovered_depth=CASE
-                        WHEN users.discovered_depth IS NULL THEN excluded.discovered_depth
-                        WHEN excluded.discovered_depth < users.discovered_depth THEN excluded.discovered_depth
-                        ELSE users.discovered_depth END,
-                     updated_at=datetime('now')"#,
-            )?;
-            let mut insert_edge = tx.prepare(
-                "INSERT OR IGNORE INTO follows (follower, following) VALUES (?1, ?2)",
-            )?;
-
-            let next_depth = (discovered_depth + 1) as i64;
-            for f in followers {
-                upsert_stub.execute(params![
-                    f.username,
-                    f.user_id,
-                    f.display_name,
-                    f.total_xp.unwrap_or(0),
-                    f.picture,
-                    next_depth
-                ])?;
-                insert_edge.execute(params![f.username, profile.username])?;
-            }
-            for f in following {
-                upsert_stub.execute(params![
-                    f.username,
-                    f.user_id,
-                    f.display_name,
-                    f.total_xp.unwrap_or(0),
-                    f.picture,
-                    next_depth
-                ])?;
-                insert_edge.execute(params![profile.username, f.username])?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Save multiple crawl results in one transaction (used for cluster batch submit).
-    pub fn save_crawl_batch(&self, results: &[(Profile, Vec<Friend>, Vec<Friend>, u32)]) -> Result<()> {
-        if results.is_empty() { return Ok(()); }
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        {
-            let mut upsert_profile = tx.prepare(
-                r#"INSERT INTO users (username, user_id, display_name, bio, total_xp, streak, learning_language, has_plus, picture, raw_json, crawled, discovered_depth, updated_at)
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, datetime('now'))
-                   ON CONFLICT(username) DO UPDATE SET
-                     user_id=COALESCE(excluded.user_id, users.user_id),
-                     display_name=COALESCE(excluded.display_name, users.display_name),
-                     bio=COALESCE(excluded.bio, users.bio),
-                     total_xp=excluded.total_xp,
-                     streak=excluded.streak,
-                     learning_language=COALESCE(excluded.learning_language, users.learning_language),
-                     has_plus=excluded.has_plus,
-                     picture=COALESCE(excluded.picture, users.picture),
-                     raw_json=excluded.raw_json,
-                     crawled=1,
-                     discovered_depth=CASE
-                        WHEN users.discovered_depth IS NULL THEN excluded.discovered_depth
-                        WHEN excluded.discovered_depth < users.discovered_depth THEN excluded.discovered_depth
-                        ELSE users.discovered_depth END,
-                     updated_at=datetime('now')"#,
-            )?;
-            let mut upsert_stub = tx.prepare(
-                r#"INSERT INTO users (username, user_id, display_name, total_xp, picture, crawled, discovered_depth, updated_at)
-                   VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, datetime('now'))
-                   ON CONFLICT(username) DO UPDATE SET
-                     user_id=COALESCE(excluded.user_id, users.user_id),
-                     display_name=COALESCE(excluded.display_name, users.display_name),
-                     total_xp=CASE WHEN excluded.total_xp > 0 THEN excluded.total_xp ELSE users.total_xp END,
-                     picture=COALESCE(excluded.picture, users.picture),
-                     discovered_depth=CASE
-                        WHEN users.discovered_depth IS NULL THEN excluded.discovered_depth
-                        WHEN excluded.discovered_depth < users.discovered_depth THEN excluded.discovered_depth
-                        ELSE users.discovered_depth END,
-                     updated_at=datetime('now')"#,
-            )?;
-            let mut insert_edge = tx.prepare(
-                "INSERT OR IGNORE INTO follows (follower, following) VALUES (?1, ?2)",
-            )?;
-
-            for (profile, followers, following, discovered_depth) in results {
-                let raw_json = serde_json::to_string(&profile.raw).unwrap_or_else(|_| "{}".into());
-                upsert_profile.execute(params![
-                    profile.username, profile.user_id, profile.display_name, profile.bio,
-                    profile.total_xp, profile.streak, profile.learning_language,
-                    profile.has_plus as i64, profile.picture, raw_json, *discovered_depth as i64
+                    if *complete { 1i64 } else { 0i64 },
+                    *discovered_depth as i64,
                 ])?;
                 let next_depth = (*discovered_depth + 1) as i64;
-                for f in followers {
-                    upsert_stub.execute(params![f.username, f.user_id, f.display_name, f.total_xp.unwrap_or(0), f.picture, next_depth])?;
+                for f in *followers {
+                    upsert_stub.execute(params![
+                        f.username,
+                        f.user_id,
+                        f.display_name,
+                        f.total_xp.unwrap_or(0),
+                        f.picture,
+                        next_depth
+                    ])?;
                     insert_edge.execute(params![f.username, profile.username])?;
                 }
-                for f in following {
-                    upsert_stub.execute(params![f.username, f.user_id, f.display_name, f.total_xp.unwrap_or(0), f.picture, next_depth])?;
+                for f in *following {
+                    upsert_stub.execute(params![
+                        f.username,
+                        f.user_id,
+                        f.display_name,
+                        f.total_xp.unwrap_or(0),
+                        f.picture,
+                        next_depth
+                    ])?;
                     insert_edge.execute(params![profile.username, f.username])?;
                 }
             }
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Save owned results in one transaction (used for cluster batch submit).
+    pub fn save_crawl_batch(&self, results: &[(Profile, Vec<Friend>, Vec<Friend>, u32)]) -> Result<()> {
+        let refs: Vec<(&Profile, &[Friend], &[Friend], u32)> = results
+            .iter()
+            .map(|(p, f, g, d)| (p, f.as_slice(), g.as_slice(), *d))
+            .collect();
+        self.save_crawl_batch_refs(&refs)
     }
 
     pub fn get_user_profile(&self, username: &str) -> Result<Option<Profile>> {
@@ -398,6 +406,7 @@ impl Db {
                 })
             }).collect();
         courses.sort_by(|a,b| b.xp.cmp(&a.xp));
+        let raw = crate::duolingo::compact_raw(&raw);
         Ok(Some(Profile { username, user_id, display_name, bio, total_xp, streak, learning_language, has_plus: has_plus != 0, picture, courses, raw }))
     }
 
