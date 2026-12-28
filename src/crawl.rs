@@ -124,19 +124,7 @@ pub async fn run_crawl(state: AppState, resume: bool) -> Result<()> {
         state.0.runtime.in_flight.fetch_sub(1, Ordering::Relaxed);
         match res {
             Ok(Ok(outcome)) => {
-                if let Some(err) = &outcome.error {
-                    state.log("warn", format!("@{}: {}", outcome.username, err)).await;
-                    // if not found or unauthorized, just continue; on rate limit we requeue once
-                    if outcome.rate_limited {
-                        // requeue with small backoff marker by pushing front eventually
-                        let k = outcome.username.to_lowercase();
-                        visited.remove(&k);
-                        if queued.insert(k) {
-                            queue.push_front(QueueItem { username: outcome.username.clone(), depth: outcome.depth, user_id_hint: outcome.user_id.clone() });
-                        }
-                        backoff_ms(500, outcome.attempt).await;
-                    }
-                } else if let Some(profile) = outcome.profile {
+                if let Some(profile) = outcome.profile {
                     crawled_count += 1;
                     state.0.runtime.crawled_this_run.store(crawled_count, Ordering::Relaxed);
                     state.0.runtime.current_depth.store(outcome.depth as u64, Ordering::Relaxed);
@@ -147,7 +135,7 @@ pub async fn run_crawl(state: AppState, resume: bool) -> Result<()> {
                         state.log("error", format!("DB save error for @{}: {}", profile.username, e)).await;
                     }
                     if let Some(err) = &outcome.error {
-                        state.log("warn", format!("@{} social fetch issue: {}", profile.username, err)).await;
+                        state.log("warn", format!("@{} social fetch issue: {} (profile saved; check JWT/token permissions)", profile.username, err)).await;
                     }
                     // enqueue neighbors
                     let f_names: Vec<String> = outcome.followers.iter().map(|f| f.username.clone()).collect();
@@ -164,6 +152,18 @@ pub async fn run_crawl(state: AppState, resume: bool) -> Result<()> {
                         save_checkpoint(&state, &settings.start_username, &visited, &queue, crawled_count).await;
                     }
                     maybe_discord_progress(&state, crawled_count).await;
+                } else if let Some(err) = &outcome.error {
+                    state.log("warn", format!("@{}: {}", outcome.username, err)).await;
+                    // if not found or unauthorized, just continue; on rate limit we requeue once
+                    if outcome.rate_limited {
+                        // requeue with small backoff marker by pushing front eventually
+                        let k = outcome.username.to_lowercase();
+                        visited.remove(&k);
+                        if queued.insert(k) {
+                            queue.push_front(QueueItem { username: outcome.username.clone(), depth: outcome.depth, user_id_hint: outcome.user_id.clone() });
+                        }
+                        backoff_ms(500, outcome.attempt).await;
+                    }
                 }
             }
             Ok(Err(e)) => {
