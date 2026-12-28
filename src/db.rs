@@ -104,6 +104,24 @@ struct StubData<'a> {
     depth: i64,
 }
 
+/// Borrowed edge plus its NOCASE sort key matching SQLite's ASCII-only
+/// case-insensitive collation.
+struct EdgeRef<'a> {
+    follower: &'a str,
+    following: &'a str,
+    key: String,
+}
+
+impl<'a> EdgeRef<'a> {
+    fn new(follower: &'a str, following: &'a str) -> Self {
+        let mut key = String::with_capacity(follower.len() + following.len() + 1);
+        key.push_str(&follower.to_ascii_lowercase());
+        key.push('\0');
+        key.push_str(&following.to_ascii_lowercase());
+        Self { follower, following, key }
+    }
+}
+
 fn follows_needs_migration(conn: &Connection) -> Result<bool> {
     let sql: Option<String> = conn
         .query_row(
@@ -154,6 +172,97 @@ fn migrate_follows_nocase(conn: &mut Connection) -> Result<()> {
          ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         params![inserted],
     )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn frontier_needs_migration(conn: &Connection) -> Result<bool> {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='crawl_frontier'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(match sql {
+        Some(s) => !s.to_ascii_uppercase().contains("SEQ INTEGER PRIMARY KEY"),
+        None => false,
+    })
+}
+
+fn visited_needs_migration(conn: &Connection) -> Result<bool> {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='crawl_visited'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(match sql {
+        Some(s) => !s.to_ascii_uppercase().contains("WITHOUT ROWID"),
+        None => false,
+    })
+}
+
+fn migrate_frontier_and_visited(conn: &mut Connection) -> Result<()> {
+    let migrate_frontier = frontier_needs_migration(conn)?;
+    let migrate_visited = visited_needs_migration(conn)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if migrate_frontier {
+        tx.execute_batch(
+            r#"
+            DROP TABLE IF EXISTS crawl_frontier_new;
+            CREATE TABLE crawl_frontier_new (
+                seq INTEGER PRIMARY KEY,
+                username_lower TEXT NOT NULL UNIQUE,
+                username TEXT NOT NULL,
+                depth INTEGER NOT NULL,
+                user_id_hint TEXT,
+                retries INTEGER NOT NULL DEFAULT 0
+            );
+            "#,
+        )?;
+        let total: i64 = tx.query_row("SELECT COUNT(*) FROM crawl_frontier", [], |r| r.get(0))?;
+        let distinct: i64 = tx.query_row("SELECT COUNT(DISTINCT seq) FROM crawl_frontier", [], |r| r.get(0))?;
+        if total == distinct {
+            tx.execute(
+                "INSERT INTO crawl_frontier_new (seq, username_lower, username, depth, user_id_hint, retries)
+                 SELECT seq, username_lower, username, depth, user_id_hint, retries
+                 FROM crawl_frontier ORDER BY seq",
+                [],
+            )?;
+        } else {
+            // Extremely defensive: legacy rows with duplicate seq values are
+            // renumbered while preserving their original ordering.
+            tx.execute(
+                "INSERT INTO crawl_frontier_new (seq, username_lower, username, depth, user_id_hint, retries)
+                 SELECT ROW_NUMBER() OVER (ORDER BY seq, username_lower) - 1,
+                        username_lower, username, depth, user_id_hint, retries
+                 FROM crawl_frontier",
+                [],
+            )?;
+        }
+        tx.execute_batch(
+            r#"
+            DROP TABLE crawl_frontier;
+            ALTER TABLE crawl_frontier_new RENAME TO crawl_frontier;
+            "#,
+        )?;
+    }
+    if migrate_visited {
+        tx.execute_batch(
+            r#"
+            DROP TABLE IF EXISTS crawl_visited_new;
+            CREATE TABLE crawl_visited_new (
+                username_lower TEXT PRIMARY KEY
+            ) WITHOUT ROWID;
+            INSERT OR IGNORE INTO crawl_visited_new (username_lower)
+                SELECT username_lower FROM crawl_visited;
+            DROP TABLE crawl_visited;
+            ALTER TABLE crawl_visited_new RENAME TO crawl_visited;
+            "#,
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -291,6 +400,7 @@ impl Db {
             PRAGMA cache_size=-131072;
             PRAGMA mmap_size=268435456;
             PRAGMA wal_autocheckpoint=8192;
+            PRAGMA journal_size_limit=67108864;
             "#,
         )?;
         let db = Self {
@@ -372,13 +482,13 @@ impl Db {
                 format_version INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS crawl_frontier (
-                username_lower TEXT PRIMARY KEY,
+                seq INTEGER PRIMARY KEY,
+                username_lower TEXT NOT NULL UNIQUE,
                 username TEXT NOT NULL,
                 depth INTEGER NOT NULL,
                 user_id_hint TEXT,
-                retries INTEGER NOT NULL DEFAULT 0,
-                seq INTEGER NOT NULL
-            ) WITHOUT ROWID;
+                retries INTEGER NOT NULL DEFAULT 0
+            );
             CREATE TABLE IF NOT EXISTS crawl_visited (
                 username_lower TEXT PRIMARY KEY
             ) WITHOUT ROWID;
@@ -396,7 +506,6 @@ impl Db {
             -- columns, so follower lookups need no extra index; only reverse
             -- (following) lookups need one secondary index.
             CREATE INDEX IF NOT EXISTS idx_follows_following_nocase ON follows(following);
-            CREATE INDEX IF NOT EXISTS idx_frontier_seq ON crawl_frontier(seq);
             "#,
         )?;
         // One-time compaction of the edges table: clustered NOCASE primary key
@@ -404,6 +513,12 @@ impl Db {
         // updates (table + PK autoindex + three secondary indexes) to two.
         if follows_needs_migration(&conn)? {
             migrate_follows_nocase(&mut conn)?;
+        }
+        // Frontier rows are mostly inserted with increasing seq. Making seq
+        // the rowid primary key removes the separate seq index and makes those
+        // inserts sequential; the unique username lookup stays a single index.
+        if frontier_needs_migration(&conn)? || visited_needs_migration(&conn)? {
+            migrate_frontier_and_visited(&mut conn)?;
         }
 
         // migration safety: add columns if missing (ignore errors)
@@ -423,6 +538,7 @@ impl Db {
             DROP INDEX IF EXISTS idx_users_missing_profile;
             DROP INDEX IF EXISTS idx_follows_follower;
             DROP INDEX IF EXISTS idx_follows_following;
+            DROP INDEX IF EXISTS idx_frontier_seq;
             "#,
         )?;
 
@@ -854,6 +970,7 @@ impl Db {
             )?;
 
             let mut stubs: HashMap<String, StubData> = HashMap::new();
+            let mut edges: Vec<EdgeRef> = Vec::new();
             for (profile, followers, following, discovered_depth, complete) in results {
                 let raw_json = profile_raw_json(profile);
                 upsert_profile.execute(params![
@@ -872,15 +989,22 @@ impl Db {
                 ])?;
                 let next_depth = (*discovered_depth + 1) as i64;
                 for f in *followers {
-                    insert_edge.execute(params![f.username, profile.username])?;
+                    edges.push(EdgeRef::new(f.username.as_str(), profile.username.as_str()));
                     merge_stub(&mut stubs, f, next_depth);
                 }
                 for f in *following {
-                    insert_edge.execute(params![profile.username, f.username])?;
+                    edges.push(EdgeRef::new(profile.username.as_str(), f.username.as_str()));
                     merge_stub(&mut stubs, f, next_depth);
                 }
             }
-            for stub in stubs.values() {
+            // Write new users in key order so both the username PK index and
+            // the case-insensitive lookup index get sequential B-tree inserts.
+            let mut stub_rows: Vec<(&StubData, String)> = stubs
+                .values()
+                .map(|s| (s, s.username.to_ascii_lowercase()))
+                .collect();
+            stub_rows.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.username.cmp(b.0.username)));
+            for (stub, _) in stub_rows {
                 upsert_stub.execute(params![
                     stub.username,
                     stub.user_id,
@@ -889,6 +1013,18 @@ impl Db {
                     stub.picture,
                     stub.depth,
                 ])?;
+            }
+            // Sort edges by the clustered (follower, following) NOCASE primary
+            // key. Sequential clustered inserts turn thousands of random
+            // B-tree page reads/writes per batch into mostly sequential ones.
+            edges.sort_by(|a, b| a.key.cmp(&b.key));
+            let mut last_key: Option<&str> = None;
+            for edge in &edges {
+                if last_key == Some(edge.key.as_str()) {
+                    continue;
+                }
+                last_key = Some(edge.key.as_str());
+                insert_edge.execute(params![edge.follower, edge.following])?;
             }
         }
         tx.commit()?;
@@ -1643,6 +1779,43 @@ mod tests {
             .unwrap();
         assert!(fresh_sql.to_ascii_uppercase().contains("WITHOUT ROWID"));
         assert!(fresh_sql.to_ascii_uppercase().contains("COLLATE NOCASE"));
+    }
+
+    #[test]
+    fn legacy_frontier_and_visited_migrate_to_compact_tables() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE crawl_frontier (
+                username_lower TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                depth INTEGER NOT NULL,
+                user_id_hint TEXT,
+                retries INTEGER NOT NULL DEFAULT 0,
+                seq INTEGER NOT NULL
+            ) WITHOUT ROWID;
+            CREATE INDEX idx_frontier_seq ON crawl_frontier(seq);
+            CREATE TABLE crawl_visited (username_lower TEXT NOT NULL);
+            INSERT INTO crawl_frontier VALUES ('alice', 'Alice', 1, '1', 0, 0);
+            INSERT INTO crawl_visited VALUES ('seed'), ('seed'), ('alice');
+            "#,
+        )
+        .unwrap();
+        assert!(frontier_needs_migration(&conn).unwrap());
+        assert!(visited_needs_migration(&conn).unwrap());
+        migrate_frontier_and_visited(&mut conn).unwrap();
+        assert!(!frontier_needs_migration(&conn).unwrap());
+        assert!(!visited_needs_migration(&conn).unwrap());
+        let sql: String = conn
+            .query_row("SELECT sql FROM sqlite_master WHERE name='crawl_frontier'", [], |r| r.get(0))
+            .unwrap();
+        assert!(sql.contains("seq INTEGER PRIMARY KEY"));
+        let seq: i64 = conn
+            .query_row("SELECT seq FROM crawl_frontier WHERE username_lower='alice'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(seq, 0);
+        let visited: i64 = conn.query_row("SELECT COUNT(*) FROM crawl_visited", [], |r| r.get(0)).unwrap();
+        assert_eq!(visited, 2);
     }
 
     #[test]

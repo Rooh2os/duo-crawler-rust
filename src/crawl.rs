@@ -154,9 +154,9 @@ impl SavePipeline {
         if self.items.is_empty() {
             return false;
         }
-        self.items.len() >= 32
-            || self.edges >= 16_000
-            || self.first_added.map(|t| t.elapsed() >= Duration::from_millis(1000)).unwrap_or(false)
+        self.items.len() >= 64
+            || self.edges >= 24_000
+            || self.first_added.map(|t| t.elapsed() >= Duration::from_millis(2000)).unwrap_or(false)
     }
 
     async fn flush(&mut self, state: &AppState, tx: &mpsc::Sender<WriteCmd>) {
@@ -403,10 +403,10 @@ async fn run_scheduler(
     };
     let mut joinset: JoinSet<Result<CrawlOutcome>> = JoinSet::new();
     let mut last_checkpoint = Instant::now();
-    let checkpoint_interval = Duration::from_secs(5);
-    let checkpoint_ops_limit = 15000usize;
+    let checkpoint_interval = Duration::from_secs(10);
+    let checkpoint_ops_limit = 30000usize;
     let cluster_primary = settings.plugin_cluster && settings.cluster_mode == "primary";
-    let (write_tx, write_rx) = mpsc::channel::<WriteCmd>(8);
+    let (write_tx, write_rx) = mpsc::channel::<WriteCmd>(4);
     let writer_task = tokio::spawn(run_write_worker(state.clone(), write_rx));
     let mut save_pipeline = SavePipeline::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
