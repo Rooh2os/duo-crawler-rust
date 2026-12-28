@@ -1,503 +1,1408 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Duo Crawler (Rust)</title>
-  <style>
-    :root{
-      --bg:#0b1020; --panel:#121a33; --panel2:#0f1730; --text:#e8eeff; --muted:#9aa7d6;
-      --accent:#58cc02; --accent2:#1cb0f6; --danger:#ff5d6c; --warn:#ffb020; --border:#253055;
-    }
-    *{box-sizing:border-box}
-    body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,sans-serif;background:linear-gradient(180deg,#0b1020,#0a0f1e);color:var(--text)}
-    header{padding:16px 20px;border-bottom:1px solid var(--border);background:rgba(18,26,51,.9);position:sticky;top:0;backdrop-filter:blur(6px);z-index:10}
-    h1{margin:0;font-size:20px;display:flex;align-items:center;gap:10px}
-    h1 span.badge{font-size:12px;color:#0b1020;background:var(--accent);padding:2px 8px;border-radius:999px;font-weight:700}
-    .sub{color:var(--muted);font-size:13px;margin-top:4px}
-    main{max-width:1400px;margin:0 auto;padding:16px;display:grid;grid-template-columns: 420px 1fr;gap:16px}
-    @media (max-width: 1100px){ main{grid-template-columns:1fr} }
-    .card{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:14px;box-shadow:0 6px 24px rgba(0,0,0,.2)}
-    .card h2{margin:0 0 10px 0;font-size:15px;color:#dbe6ff}
-    .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-    .grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
-    label{font-size:12px;color:var(--muted);display:block;margin-bottom:4px}
-    input,select,textarea{width:100%;padding:9px 10px;border-radius:10px;border:1px solid #31406e;background:#0c1430;color:var(--text);outline:none}
-    input:focus,select:focus,textarea:focus{border-color:var(--accent2)}
-    button{padding:9px 12px;border-radius:10px;border:1px solid #35508a;background:#18244a;color:var(--text);cursor:pointer;font-weight:600}
-    button:hover{filter:brightness(1.1)}
-    button.primary{background:#1f6f1a;border-color:#2ea326}
-    button.danger{background:#5a1f2a;border-color:#8a3545}
-    button.warn{background:#5a4218;border-color:#8a6a2a}
-    button.small{padding:6px 9px;font-size:12px}
-    .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
-    .stat{background:var(--panel2);border:1px solid var(--border);border-radius:10px;padding:10px}
-    .stat .k{font-size:11px;color:var(--muted)}
-    .stat .v{font-size:20px;font-weight:800;margin-top:4px}
-    .stat .v.green{color:#7cf2a6}
-    .stat .v.blue{color:#7dc8ff}
-    .pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:12px;border:1px solid var(--border);background:#0f1730}
-    .dot{width:8px;height:8px;border-radius:50%;background:#777}
-    .dot.on{background:#58cc02;box-shadow:0 0 0 4px rgba(88,204,2,.12)}
-    .dot.off{background:#ff6b7a}
-    .logs{height:360px;overflow:auto;background:#081022;border:1px solid var(--border);border-radius:10px;padding:10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.45}
-    .log{padding:2px 0;border-bottom:1px dashed rgba(255,255,255,.04)}
-    .log .ts{color:#7f8bb8}
-    .log.error{color:#ff9aa7}
-    .log.warn{color:#ffd27a}
-    .log.info{color:#cfe2ff}
-    .muted{color:var(--muted)}
-    .divider{height:1px;background:var(--border);margin:12px 0}
-    table{width:100%;border-collapse:collapse;font-size:12px}
-    th,td{padding:8px 6px;border-bottom:1px solid #223055;text-align:left;vertical-align:top}
-    th{color:#b9c8ef;font-weight:700}
-    a{color:#8fd3ff}
-    .tabs{display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap}
-    .tab{padding:8px 10px;border-radius:10px;border:1px solid var(--border);background:#0f1730;cursor:pointer;font-size:12px;font-weight:700;color:#c8d7ff}
-    .tab.active{background:#1a2a55;border-color:#3f64b0}
-    .hidden{display:none}
-    .footer-note{font-size:12px;color:var(--muted);margin-top:8px}
-    .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Duo Crawler (Rust) — Network Studio</title>
+<style>
+  :root {
+    --bg:#070d18; --bg2:#0b1424; --panel:rgba(15,24,42,.92); --panel2:#121f36;
+    --line:rgba(148,163,184,.16); --line2:rgba(148,163,184,.30);
+    --text:#eef4ff; --muted:#93a4c3; --dim:#64748b;
+    --green:#58cc02; --green2:#7df02f; --blue:#1cb0f6; --cyan:#22d3ee;
+    --purple:#a78bfa; --amber:#f59e0b; --red:#ff4b4b; --pink:#f472b6;
+    --radius:16px; --radius-sm:10px; --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    --sans:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;min-height:100%}
+  body{font-family:var(--sans);color:var(--text);line-height:1.45;
+    background:radial-gradient(1100px 620px at 10% -10%,rgba(88,204,2,.14),transparent 60%),
+      radial-gradient(900px 540px at 100% 0%,rgba(28,176,246,.13),transparent 55%),
+      radial-gradient(900px 700px at 60% 110%,rgba(167,139,250,.1),transparent 60%),var(--bg);
+    background-attachment:fixed}
+  button,input,select,textarea{font:inherit;color:inherit}
+  button{cursor:pointer}
+  a{color:var(--cyan)}
+  .hidden{display:none!important}
+  .mono{font-family:var(--mono)}
+  .muted{color:var(--muted)} .dim{color:var(--dim)}
+  .tiny{font-size:11px} .xs{font-size:12px} .sm{font-size:13px}
+  .ok{color:var(--green2)} .warn{color:var(--amber)} .err{color:var(--red)} .blue{color:var(--blue)}
+  .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .row.between{justify-content:space-between}
+  .grow{flex:1;min-width:0}
+  .stack{display:flex;flex-direction:column;gap:12px}
+  h1,h2,h3,h4{margin:0}
+  header{position:sticky;top:0;z-index:30;background:rgba(7,13,24,.82);backdrop-filter:blur(14px);border-bottom:1px solid var(--line)}
+  .topbar{max-width:1560px;margin:0 auto;padding:12px 20px;display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+  .brand{display:flex;align-items:center;gap:10px}
+  .brand .logo{width:40px;height:40px;border-radius:12px;display:grid;place-items:center;font-size:22px;background:linear-gradient(135deg,rgba(88,204,2,.28),rgba(28,176,246,.22));border:1px solid rgba(125,240,47,.3)}
+  .brand h1{font-size:17px;font-weight:800;letter-spacing:-.02em}
+  .brand p{margin:0;font-size:11px;color:var(--muted)}
+  nav{display:flex;gap:4px;padding:4px;border:1px solid var(--line);border-radius:12px;background:rgba(15,24,42,.75);flex-wrap:wrap}
+  .nav-btn{border:0;background:transparent;padding:7px 12px;border-radius:8px;font-size:12px;font-weight:700;color:var(--muted)}
+  .nav-btn:hover{color:var(--text);background:rgba(148,163,184,.1)}
+  .nav-btn.active{background:linear-gradient(135deg,rgba(88,204,2,.25),rgba(28,176,246,.2));color:var(--text);box-shadow:inset 0 0 0 1px rgba(125,240,47,.28)}
+  .top-right{margin-left:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .pill{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;font-size:11px;font-weight:700;border:1px solid var(--line);background:rgba(15,24,42,.8);color:var(--muted)}
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--dim)}
+  .dot.on{background:var(--green2);box-shadow:0 0 10px rgba(125,240,47,.7)}
+  .dot.warn{background:var(--amber)} .dot.err{background:var(--red)}
+  main{max-width:1560px;margin:0 auto;padding:20px}
+  .page{display:flex;flex-direction:column;gap:16px}
+  .grid{display:grid;gap:16px}
+  .cols-2{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .cols-3{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .cols-4{grid-template-columns:repeat(4,minmax(0,1fr))}
+  .scraper-grid{display:grid;grid-template-columns:minmax(360px,460px) minmax(0,1fr);gap:16px;align-items:start}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:16px;box-shadow:0 16px 40px rgba(0,0,0,.22)}
+  .card h2{font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--green2);margin-bottom:12px;display:flex;align-items:center;gap:8px;justify-content:space-between}
+  .card h2.blue{color:var(--cyan)} .card h2.purple{color:var(--purple)} .card h2.amber{color:var(--amber)} .card h2.red{color:#fca5a5}
+  .field{display:flex;flex-direction:column;gap:5px;min-width:0}
+  .field label,.label{font-size:11px;font-weight:700;color:var(--muted);letter-spacing:.02em}
+  input[type=text],input[type=password],input[type=number],select,textarea{width:100%;padding:9px 11px;border-radius:10px;border:1px solid var(--line2);background:rgba(6,12,24,.82);outline:none;font-size:13px}
+  input:focus,select:focus,textarea:focus{border-color:rgba(28,176,246,.65);box-shadow:0 0 0 3px rgba(28,176,246,.12)}
+  input[type=checkbox],input[type=radio]{accent-color:var(--green);width:15px;height:15px}
+  textarea{resize:vertical;font-family:var(--mono);font-size:12px}
+  .check{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600;color:var(--text);cursor:pointer;user-select:none}
+  .check small{color:var(--muted);font-weight:500}
+  .btn{border:1px solid var(--line2);background:rgba(148,163,184,.09);padding:9px 13px;border-radius:10px;font-size:12px;font-weight:800;color:var(--text);transition:.15s}
+  .btn:hover:not(:disabled){background:rgba(148,163,184,.18)}
+  .btn:disabled{opacity:.38;cursor:not-allowed}
+  .btn.primary{background:linear-gradient(135deg,#58cc02,#3eae00);border-color:transparent;color:#04120a}
+  .btn.primary:hover:not(:disabled){filter:brightness(1.08)}
+  .btn.blue{background:linear-gradient(135deg,#1cb0f6,#0d8bd0);border-color:transparent;color:#03121d}
+  .btn.danger{background:rgba(255,75,75,.14);border-color:rgba(255,75,75,.4);color:#ffb3b3}
+  .btn.amber{background:rgba(245,158,11,.13);border-color:rgba(245,158,11,.38);color:#fcd34d}
+  .btn.cyan{background:rgba(34,211,238,.11);border-color:rgba(34,211,238,.35);color:#a5f3fc}
+  .btn.small{padding:6px 10px;font-size:11px;border-radius:8px}
+  .btn.wide{width:100%}
+  .stat{padding:14px;border-radius:14px;border:1px solid var(--line);background:rgba(11,20,36,.8);text-align:center}
+  .stat .k{font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);font-weight:700}
+  .stat .v{font-size:23px;font-weight:800;margin-top:3px;font-variant-numeric:tabular-nums}
+  .stats6{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px}
+  .seg{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+  .seg label{display:flex;align-items:center;justify-content:center;gap:6px;padding:8px;border:1px solid var(--line2);border-radius:9px;background:rgba(6,12,24,.6);font-size:12px;font-weight:700;cursor:pointer}
+  .seg label:has(input:checked){border-color:rgba(125,240,47,.5);background:rgba(88,204,2,.12);color:var(--green2)}
+  .quick-row{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;padding:10px 12px;border-radius:12px;border:1px solid var(--line);background:rgba(6,12,24,.5);font-size:12px}
+  .badge{display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:999px;font-size:10px;font-weight:800;border:1px solid var(--line2);background:rgba(148,163,184,.08)}
+  .badge.on{color:var(--green2);border-color:rgba(88,204,2,.35);background:rgba(88,204,2,.1)}
+  .badge.off{color:var(--dim)}
+  .badge.amber{color:var(--amber);border-color:rgba(245,158,11,.35);background:rgba(245,158,11,.08)}
+  .badge.blue{color:var(--cyan);border-color:rgba(34,211,238,.35);background:rgba(34,211,238,.08)}
+  .terminal{background:#040a13;border:1px solid var(--line);border-radius:12px;padding:12px;font-family:var(--mono);font-size:11.5px;line-height:1.55;height:480px;max-height:56vh;overflow:auto;white-space:pre-wrap;word-break:break-word;user-select:text}
+  .log-line{padding:1px 0}
+  .log-line .ts{color:#475569;margin-right:7px}
+  .log-line.error .msg{color:#fca5a5} .log-line.warn .msg{color:#fcd34d} .log-line.info .msg{color:#a7f3d0} .log-line.debug .msg{color:#93c5fd}
+  .log-toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .table-wrap{overflow:auto;border:1px solid var(--line);border-radius:12px;background:rgba(6,12,24,.55)}
+  table{width:100%;border-collapse:collapse;font-size:12px}
+  th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+  th{position:sticky;top:0;background:#0d1729;color:var(--muted);font-size:10px;text-transform:uppercase;letter-spacing:.06em;z-index:1}
+  tr:last-child td{border-bottom:0}
+  tbody tr:hover{background:rgba(148,163,184,.05)}
+  .link-user{color:var(--cyan);cursor:pointer;text-decoration:none;font-weight:700}
+  .link-user:hover{text-decoration:underline}
+  .avatar{width:66px;height:66px;border-radius:18px;border:1px solid var(--line2);object-fit:cover;background:rgba(88,204,2,.1);display:grid;place-items:center;font-size:28px;overflow:hidden}
+  .avatar img{width:100%;height:100%;object-fit:cover}
+  .subtabs{display:flex;gap:5px;padding:4px;border:1px solid var(--line);border-radius:10px;background:rgba(6,12,24,.6);width:fit-content;flex-wrap:wrap}
+  .subtabs button{border:0;background:transparent;color:var(--muted);font-size:12px;font-weight:700;padding:6px 11px;border-radius:7px}
+  .subtabs button.active{background:rgba(28,176,246,.2);color:var(--text);box-shadow:inset 0 0 0 1px rgba(28,176,246,.3)}
+  .kv{display:grid;grid-template-columns:170px minmax(0,1fr);gap:6px 12px;font-size:12px}
+  .kv .k{color:var(--muted);font-weight:600}
+  .kv .v{font-family:var(--mono);word-break:break-word}
+  .code{background:#040a13;border:1px solid var(--line);border-radius:10px;padding:10px;font-family:var(--mono);font-size:11.5px;white-space:pre-wrap;overflow:auto;max-height:320px}
+  .inline-result{margin-top:10px;font-size:12px;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:rgba(6,12,24,.65);white-space:pre-wrap;word-break:break-word;min-height:38px;font-family:var(--mono)}
+  .plugin-card{display:flex;gap:12px;align-items:flex-start;padding:12px;border:1px solid var(--line);border-radius:12px;background:rgba(6,12,24,.45)}
+  .plugin-card .ico{font-size:21px}
+  .plugin-card.disabled{opacity:.55}
+  #toasts{position:fixed;bottom:18px;right:18px;z-index:80;display:flex;flex-direction:column;gap:8px;max-width:400px}
+  .toast{padding:11px 14px;border-radius:11px;border:1px solid var(--line2);background:#0f1b2e;box-shadow:0 16px 40px rgba(0,0,0,.4);font-size:12px;font-weight:600}
+  .toast.ok{border-color:rgba(88,204,2,.45);color:#d9f99d} .toast.err{border-color:rgba(255,75,75,.5);color:#fecaca} .toast.warn{border-color:rgba(245,158,11,.45);color:#fde68a}
+  .modal-bg{position:fixed;inset:0;z-index:90;background:rgba(2,6,14,.72);backdrop-filter:blur(5px);display:flex;align-items:center;justify-content:center;padding:16px}
+  .modal{max-width:440px;width:100%;background:#0f1b2e;border:1px solid var(--line2);border-radius:18px;padding:20px;box-shadow:0 30px 80px rgba(0,0,0,.6)}
+  .progress{height:7px;border-radius:999px;background:rgba(148,163,184,.12);overflow:hidden}
+  .progress > div{height:100%;background:linear-gradient(90deg,var(--green),var(--cyan));width:0%;transition:width .35s}
+  .caveat{border:1px solid rgba(245,158,11,.3);background:rgba(245,158,11,.07);border-radius:12px;padding:10px 12px;font-size:12px;color:#fde68a}
+  .sim-banner{border:1px solid rgba(34,211,238,.35);background:rgba(34,211,238,.08);border-radius:12px;padding:9px 12px;font-size:12px;color:#a5f3fc;display:flex;align-items:center;gap:8px}
+  .friend-chip{display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border-radius:999px;border:1px solid var(--line);background:rgba(148,163,184,.05);font-size:11px;margin:2px}
+  .history-chip{border:1px solid var(--line2);background:rgba(148,163,184,.07);border-radius:999px;padding:4px 10px;font-size:11px;color:var(--muted)}
+  .history-chip:hover{color:var(--text)}
+  @media(max-width:1180px){.scraper-grid{grid-template-columns:1fr}.stats6{grid-template-columns:repeat(3,1fr)}.cols-4{grid-template-columns:repeat(2,1fr)}}
+  @media(max-width:820px){.cols-2,.cols-3{grid-template-columns:1fr}.stats6{grid-template-columns:repeat(2,1fr)}.top-right{margin-left:0;width:100%}}
+</style>
 </head>
 <body>
-  <header>
-    <h1>🦉 Duo Crawler <span class="badge">Rust</span></h1>
-    <div class="sub">Fast Duolingo follower/following network crawler • Web UI • Headless/Docker • Exports • Gephi/Discord/Cluster</div>
-  </header>
-  <main>
-    <div class="col">
+<header>
+  <div class="topbar">
+    <div class="brand">
+      <div class="logo">🦉</div>
+      <div><h1>Duo Crawler <span class="badge blue">RUST</span></h1><p>Follower network studio · resumable · concurrent</p></div>
+    </div>
+    <nav id="nav">
+      <button class="nav-btn active" data-tab="crawler">🕷️ Crawler</button>
+      <button class="nav-btn" data-tab="profile">👤 Profile Viewer</button>
+      <button class="nav-btn" data-tab="gephi">🕸️ Gephi</button>
+      <button class="nav-btn" data-tab="discord">💬 Discord</button>
+      <button class="nav-btn" data-tab="cluster">🌐 Cluster</button>
+      <button class="nav-btn" data-tab="settings">⚙️ Settings</button>
+      <button class="nav-btn" data-tab="help">📚 API / Help</button>
+    </nav>
+    <div class="top-right">
+      <span class="pill"><span id="runDot" class="dot"></span><span id="runText">Idle</span></span>
+      <span class="pill">Role: <strong id="rolePill" style="margin-left:4px">PRIMARY</strong></span>
+      <span class="pill"><span id="simPill" class="hidden" style="color:var(--cyan);font-weight:800">SIMULATION</span></span>
+    </div>
+  </div>
+</header>
+
+<div id="toasts"></div>
+<div id="modalRoot" class="modal-bg hidden">
+  <div class="modal">
+    <h3 id="modalTitle" style="font-size:16px;margin-bottom:7px">Confirm action</h3>
+    <p id="modalBody" class="sm muted" style="margin:0 0 18px"></p>
+    <div class="row" style="justify-content:flex-end">
+      <button class="btn" onclick="closeModal(false)">Cancel</button>
+      <button id="modalOk" class="btn danger" onclick="closeModal(true)">Confirm</button>
+    </div>
+  </div>
+</div>
+
+<main>
+<!-- ===================== CRAWLER ===================== -->
+<section class="page" id="page-crawler">
+  <div id="crawlerSimBanner" class="sim-banner hidden">🧪 <strong>Simulation mode is ON</strong> — crawls use deterministic synthetic Duolingo profiles and connections instead of live HTTP requests.</div>
+  <div id="workerModeBanner" class="sim-banner hidden" style="border-color:rgba(34,211,238,.35);background:rgba(34,211,238,.07);display:flex;justify-content:space-between">
+    <span>🔗 <strong>Worker node mode</strong> — this node automatically links to the primary server in standby and wakes when the primary starts a crawl.</span>
+    <span class="row"><input id="quick_primary_url" type="text" placeholder="http://100.x.y.z:8000" style="width:240px" onchange="quickPrimaryUrl(this.value)"><button class="btn cyan small" onclick="testCluster()">Test</button></span>
+  </div>
+
+  <div class="scraper-grid">
+    <div class="stack">
       <div class="card">
-        <h2>Control</h2>
-        <div class="row" style="margin-bottom:10px">
-          <span class="pill"><span id="runDot" class="dot off"></span><span id="runText">Idle</span></span>
-          <span class="pill">Mode: <strong id="modeText" style="margin-left:6px">primary</strong></span>
-          <span class="pill">Last: <strong id="lastUser" class="mono" style="margin-left:6px">-</strong></span>
-        </div>
-        <div class="stats">
-          <div class="stat"><div class="k">Crawled (run)</div><div class="v green" id="stRun">0</div></div>
-          <div class="stat"><div class="k">DB users</div><div class="v blue" id="stUsers">0</div></div>
-          <div class="stat"><div class="k">DB edges</div><div class="v blue" id="stEdges">0</div></div>
-          <div class="stat"><div class="k">Queue</div><div class="v" id="stQueue">0</div></div>
-        </div>
-        <div class="divider"></div>
-        <div class="row">
-          <button class="primary" onclick="startCrawl()">▶ Start</button>
-          <button class="warn" onclick="resumeCrawl()">⏯ Resume</button>
-          <button class="danger" onclick="stopCrawl()">⏹ Stop</button>
-          <button onclick="refreshAll()">↻ Refresh</button>
-        </div>
-        <div class="row" style="margin-top:8px">
-          <button class="small" onclick="clearDb()">🗑 Clear DB</button>
-          <button class="small" onclick="exportData('csv')">Export CSV</button>
-          <button class="small" onclick="exportData('graphml')">GraphML</button>
-          <button class="small" onclick="exportData('gexf')">GEXF</button>
-          <button class="small" onclick="exportData('json')">JSON</button>
-          <button class="small" onclick="exportData('html')">HTML map</button>
-        </div>
-        <div class="footer-note">Tip: for big graphs, use CSV/GraphML/GEXF. The HTML map is capped for browser performance.</div>
-      </div>
-
-      <div class="card" style="margin-top:16px">
-        <h2>Settings</h2>
-        <div class="grid2">
-          <div>
-            <label>Start username</label>
-            <input id="start_username" placeholder="DuoOwl" />
+        <h2>1 · Target &amp; Traversal <span id="quickRoleBadge" class="badge blue">PRIMARY</span></h2>
+        <div class="stack">
+          <div class="cols-2 grid" style="gap:10px">
+            <div class="field"><label>Starting Duolingo username</label><input id="start_username" type="text" placeholder="DuoOwl"></div>
+            <div class="field"><label>Parallel workers (1–128)</label><input id="workers" type="number" min="1" max="128" value="16"></div>
           </div>
-          <div>
-            <label>Cluster mode</label>
-            <select id="cluster_mode">
-              <option value="primary">Primary (master DB)</option>
-              <option value="worker">Worker (remote crawler)</option>
-            </select>
-          </div>
-        </div>
-        <div class="grid2" style="margin-top:8px">
-          <div>
-            <label>Crawl direction</label>
-            <select id="crawl_direction">
-              <option value="both">Both (followers + following)</option>
-              <option value="followers">Followers only</option>
-              <option value="following">Following only</option>
-            </select>
-          </div>
-          <div>
-            <label>Order</label>
-            <select id="crawl_order">
-              <option value="bfs">BFS (lowest depth first)</option>
-              <option value="dfs">DFS (deepest first)</option>
-              <option value="fifo">FIFO</option>
-              <option value="random">Random</option>
-            </select>
-          </div>
-        </div>
-        <div class="grid2" style="margin-top:8px">
-          <div>
-            <label>Max depth (empty = none)</label>
-            <input id="max_depth" type="number" min="0" placeholder="2" />
-          </div>
-          <div>
-            <label>Max profiles (empty = none)</label>
-            <input id="max_profiles" type="number" min="1" placeholder="200" />
-          </div>
-        </div>
-        <div class="grid2" style="margin-top:8px">
-          <div>
-            <label>Workers (parallel requests)</label>
-            <input id="workers" type="number" min="1" max="128" value="16" />
-          </div>
-          <div>
-            <label>Request delay (ms)</label>
-            <input id="request_delay_ms" type="number" min="0" value="50" />
-          </div>
-        </div>
-        <div class="grid2" style="margin-top:8px">
-          <div>
-            <label>Skip already-scanned profiles</label>
-            <select id="skip_scanned">
-              <option value="true">Yes (fast expand)</option>
-              <option value="false">No</option>
-            </select>
-          </div>
-          <div>
-            <label>Infinite crawl</label>
-            <select id="infinite">
-              <option value="false">No (use limits)</option>
-              <option value="true">Yes (ignore limits)</option>
-            </select>
-          </div>
-        </div>
-        <div style="margin-top:8px">
-          <label>Duolingo JWT token (optional but needed for follower/following lists)</label>
-          <input id="jwt_token" placeholder="Paste jwt_token value" />
-          <div class="muted" id="jwtMasked" style="margin-top:4px"></div>
-        </div>
-
-        <div class="divider"></div>
-        <h2>Cluster (optional)</h2>
-        <div class="grid2">
-          <div>
-            <label>Primary URL (for worker mode)</label>
-            <input id="cluster_primary_url" placeholder="http://100.x.y.z:8000" />
-          </div>
-          <div>
-            <label>Node name</label>
-            <input id="cluster_node_name" placeholder="my-node" />
-          </div>
-        </div>
-        <div class="grid2" style="margin-top:8px">
-          <div>
-            <label>Cluster secret (shared)</label>
-            <input id="cluster_secret" placeholder="optional shared secret" />
-          </div>
-          <div>
-            <label>Batch size (worker lease)</label>
-            <input id="cluster_batch_size" type="number" min="1" max="500" value="32" />
-          </div>
-        </div>
-
-        <div class="divider"></div>
-        <h2>Plugins</h2>
-        <div class="grid2">
-          <div>
-            <label>Discord webhook enabled</label>
-            <select id="discord_enabled"><option value="false">No</option><option value="true">Yes</option></select>
-          </div>
-          <div>
-            <label>Gephi push enabled</label>
-            <select id="gephi_enabled"><option value="false">No</option><option value="true">Yes</option></select>
-          </div>
-        </div>
-        <div style="margin-top:8px">
-          <label>Discord webhook URL</label>
-          <input id="discord_webhook_url" placeholder="https://discord.com/api/webhooks/..." />
-        </div>
-        <div class="grid2" style="margin-top:8px">
-          <div>
-            <label>Gephi host</label>
-            <input id="gephi_host" placeholder="127.0.0.1" />
-          </div>
-          <div>
-            <label>Gephi port / workspace</label>
-            <div class="row" style="gap:6px">
-              <input id="gephi_port" type="number" min="1" value="8080" style="width:40%" />
-              <input id="gephi_workspace" value="workspace1" style="width:60%" />
+          <div class="field">
+            <label>Connections direction</label>
+            <div class="seg">
+              <label><input type="radio" name="crawl_direction" value="both"> Both</label>
+              <label><input type="radio" name="crawl_direction" value="followers"> Followers</label>
+              <label><input type="radio" name="crawl_direction" value="following"> Following</label>
             </div>
           </div>
+          <div class="cols-2 grid" style="gap:10px">
+            <div class="field"><label>Queue traversal order</label>
+              <select id="crawl_order">
+                <option value="bfs">BFS — lowest depth first</option>
+                <option value="dfs">DFS — deepest first</option>
+                <option value="fifo">FIFO — discovery order</option>
+                <option value="random">Random walk</option>
+              </select>
+            </div>
+            <div class="field"><label>Request delay (ms)</label><input id="request_delay_ms" type="number" min="0" max="10000" value="50"></div>
+          </div>
+          <div class="cols-2 grid" style="gap:10px">
+            <label class="check"><input id="skip_scanned" type="checkbox"> Skip scanned accounts <small>(expand depth from SQLite)</small></label>
+            <label class="check"><input id="use_simulation" type="checkbox"> Simulation mode <small>(no network)</small></label>
+          </div>
         </div>
-
-        <div class="row" style="margin-top:12px">
-          <button class="primary" onclick="saveSettings()">💾 Save settings</button>
-          <button onclick="loadSettings()">Reload</button>
-          <button class="small" onclick="testDiscord()">Test Discord</button>
-        </div>
-        <div class="footer-note">Settings are saved to <span class="mono">duolingo_crawler_settings.json</span> in the data directory.</div>
       </div>
-    </div>
 
-    <div class="col">
       <div class="card">
-        <div class="tabs">
-          <div class="tab active" id="tab-logs" onclick="showTab('logs')">Live logs</div>
-          <div class="tab" id="tab-profile" onclick="showTab('profile')">Profile explorer</div>
-          <div class="tab" id="tab-cluster" onclick="showTab('cluster')">Cluster</div>
-          <div class="tab" id="tab-help" onclick="showTab('help')">Help / API</div>
-        </div>
-
-        <div id="panel-logs">
-          <div class="row" style="margin-bottom:8px;justify-content:space-between">
-            <div class="muted">Auto-refreshing. Shows crawler events and errors.</div>
-            <button class="small" onclick="clearLogsUi()">Clear view</button>
+        <h2 class="blue">2 · Stop Rules &amp; Backfill</h2>
+        <div class="stack">
+          <div class="cols-2 grid" style="gap:10px">
+            <div class="field"><label class="check"><input id="use_depth_limit" type="checkbox"> Limit by max depth</label><input id="max_depth" type="number" min="1" max="100" placeholder="2"></div>
+            <div class="field"><label class="check"><input id="use_profiles_limit" type="checkbox"> Limit by max profiles</label><input id="max_profiles" type="number" min="1" placeholder="200"></div>
           </div>
-          <div class="logs" id="logs"></div>
-        </div>
-
-        <div id="panel-profile" class="hidden">
-          <div class="row" style="margin-bottom:10px">
-            <input id="lookupUser" placeholder="Enter Duolingo username (e.g. DuoOwl)" style="max-width:340px" />
-            <button class="primary" onclick="lookupProfile()">Lookup</button>
-          </div>
-          <div id="profileOut" class="muted">Lookup a user to see profile details and follower/following lists.</div>
-        </div>
-
-        <div id="panel-cluster" class="hidden">
-          <div class="muted" style="margin-bottom:8px">Workers that have leased/submitted tasks (primary mode). Workers poll <span class="mono">/api/cluster/lease</span> and post results to <span class="mono">/api/cluster/submit</span>.</div>
-          <div id="clusterOut" class="muted">No workers yet.</div>
-        </div>
-
-        <div id="panel-help" class="hidden">
-          <div class="muted" style="line-height:1.7">
-            <p><strong>Quick start (local):</strong></p>
-            <pre class="mono" style="white-space:pre-wrap;background:#081022;padding:10px;border-radius:8px;border:1px solid var(--border)">cargo run --release -- --data-dir ./data
-# then open http://localhost:8000</pre>
-            <p><strong>Headless (Docker/autostart):</strong> set <span class="mono">DUO_HEADLESS=1</span> and <span class="mono">DUO_AUTOSTART=1</span>, and pass settings via env or precreated settings file in <span class="mono">/data</span>.</p>
-            <p><strong>JWT token:</strong> needed for follower/following endpoints. Copy the <span class="mono">jwt_token</span> cookie from duolingo.com while logged in and paste it in Settings.</p>
-            <p><strong>API endpoints:</strong></p>
-            <ul>
-              <li><span class="mono">GET /api/status</span> — status + stats</li>
-              <li><span class="mono">GET/POST /api/settings</span> — read/update settings</li>
-              <li><span class="mono">POST /api/crawl/start|resume|stop</span></li>
-              <li><span class="mono">GET /api/profile/&lt;username&gt;</span></li>
-              <li><span class="mono">GET /api/export/{csv,json,graphml,gexf,html}</span></li>
-              <li><span class="mono">POST /api/cluster/lease</span>, <span class="mono">/api/cluster/submit</span> (worker mode uses these)</li>
-            </ul>
-            <p><strong>Cluster:</strong> run one primary (saves DB). Run workers with <span class="mono">cluster_mode=worker</span> and <span class="mono">cluster_primary_url</span> pointing to the primary. Workers crawl and send results back.</p>
+          <label class="check" style="color:var(--amber)"><input id="infinite" type="checkbox"> ♾️ Infinite crawl <small>(ignore both limits until stopped)</small></label>
+          <div id="ruleSummary" class="caveat">No rule summary yet.</div>
+          <div class="row">
+            <button class="btn amber" style="flex:1" id="btnBackfill" onclick="startBackfill()">⚡ Backfill profiles/streaks</button>
+            <span class="tiny muted">Updates uninspected frontier users without marking them crawled.</span>
           </div>
         </div>
       </div>
+
+      <div class="card">
+        <h2 class="purple">3 · Controls &amp; Actions</h2>
+        <div class="stack">
+          <div class="grid cols-2" style="gap:9px">
+            <button id="btnStart" class="btn primary" onclick="startCrawl()">▶ Start New Crawl</button>
+            <button id="btnStop" class="btn danger" onclick="stopCrawl()">⏹ Stop &amp; Save Queue</button>
+            <button id="btnResume" class="btn blue" style="grid-column:1/-1" onclick="resumeCrawl()">⏯ Resume Crawl</button>
+          </div>
+          <div class="row">
+            <button class="btn cyan small" onclick="gephiAction('push')">📤 Push DB to Gephi</button>
+            <button class="btn cyan small" onclick="gephiAction('test')">🔌 Test Gephi</button>
+            <button class="btn danger small" style="margin-left:auto" onclick="clearDb()">🗑 Clear DB</button>
+          </div>
+          <div class="field"><label>Exports</label>
+            <div class="row" id="exportRow">
+              <a class="btn small" href="/api/export/gexf">🌐 GEXF</a>
+              <a class="btn small" href="/api/export/graphml">📊 GraphML</a>
+              <a class="btn small" href="/api/export/csv">📄 Edges CSV</a>
+              <a class="btn small" href="/api/export/json">🧾 JSON</a>
+              <a class="btn small" href="/api/export/html">🗺️ HTML Map</a>
+            </div>
+          </div>
+          <div id="pluginQuickRow" class="row"></div>
+        </div>
+      </div>
     </div>
-  </main>
 
+    <div class="stack">
+      <div class="stats6">
+        <div class="stat"><div class="k">Crawled (run)</div><div class="v ok" id="stRun">0</div></div>
+        <div class="stat"><div class="k">Current depth</div><div class="v blue" id="stDepth">0</div></div>
+        <div class="stat" style="border-color:rgba(34,211,238,.35)"><div class="k" style="color:var(--cyan)" id="stDepthQLabel">Depth queue</div><div class="v" style="color:var(--cyan)" id="stDepthQ">0</div></div>
+        <div class="stat"><div class="k">Total queue</div><div class="v warn" id="stQueue">0</div></div>
+        <div class="stat"><div class="k">DB users</div><div class="v" id="stUsers">0</div></div>
+        <div class="stat"><div class="k">DB edges</div><div class="v" style="color:var(--purple)" id="stEdges">0</div></div>
+      </div>
+
+      <div class="grid cols-4" style="gap:10px">
+        <div class="stat"><div class="k">Crawl speed</div><div class="v" style="font-size:18px;color:var(--cyan)" id="stSpeed">0 /min</div></div>
+        <div class="stat"><div class="k">In flight</div><div class="v" style="font-size:18px" id="stInFlight">0</div></div>
+        <div class="stat"><div class="k">DB crawled</div><div class="v" style="font-size:18px" id="stCrawledDb">0</div></div>
+        <div class="stat"><div class="k">Cluster workers</div><div class="v" style="font-size:18px" id="stClusterRate">0 /min</div></div>
+      </div>
+
+      <div class="card">
+        <div class="row between">
+          <div class="row"><span class="badge" id="modeBadge">primary</span><span class="sm muted">Last: <strong class="mono" id="lastUser">—</strong></span><span class="sm muted">Started: <span id="startedAt">—</span></span></div>
+          <div class="row"><span class="sm muted">Checkpoint:</span><strong class="mono sm" id="checkpointText">none</strong></div>
+        </div>
+        <div class="progress" style="margin-top:12px"><div id="progressBar"></div></div>
+        <div class="row between" style="margin-top:6px">
+          <span class="tiny muted" id="progressText">Idle — ready to start.</span>
+          <span class="tiny muted" id="elapsedText"></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 class="blue">Crawler Activity Log
+          <span class="row">
+            <label class="check tiny"><input id="logFollow" type="checkbox" checked> 📌 Follow</label>
+            <label class="check tiny"><input id="logNewest" type="checkbox"> ⬆ Newest top</label>
+            <select id="logFilter" class="tiny" style="width:auto;padding:4px 7px"><option value="all">All levels</option><option value="error">Errors</option><option value="warn">Warnings</option><option value="info">Info</option></select>
+            <button class="btn small" onclick="clearLogs()">🧹 Clear</button>
+          </span>
+        </h2>
+        <div id="terminal" class="terminal"></div>
+      </div>
+    </div>
+  </div>
+</section>
+<!-- ===================== PROFILE VIEWER ===================== -->
+<section class="page hidden" id="page-profile">
+  <div id="viewerDisabled" class="caveat hidden">Profile Viewer plugin is disabled. Enable it in Settings → Modular Plugins.</div>
+  <div class="card">
+    <div class="row">
+      <button class="btn small" id="btnBack" onclick="historyStep(-1)">◀ Back</button>
+      <button class="btn small" id="btnFwd" onclick="historyStep(1)">Forward ▶</button>
+      <input id="profileSearch" class="grow" type="text" placeholder="Enter any Duolingo username (e.g. DuoOwl)…" style="min-width:220px">
+      <button class="btn primary" onclick="lookupProfile(profileSearch.value)">🔍 Lookup</button>
+      <button class="btn amber" onclick="useProfileForCrawl()">🕷 Use for crawl</button>
+    </div>
+    <div class="row" id="profileHistory" style="margin-top:10px"></div>
+    <div id="profileStatus" class="xs blue" style="margin-top:8px">Search for a user to inspect their profile.</div>
+  </div>
+  <div id="profileOutput" class="grid cols-2"></div>
+  <div id="profilePlaceholder" class="card muted sm">Profile results — overview, courses (including V2 courses such as Chess, Math, Music), raw profile JSON and clickable follower/following lists — will appear here.</div>
+</section>
+
+<!-- ===================== GEPHI ===================== -->
+<section class="page hidden" id="page-gephi">
+  <div class="card">
+    <h2>🕸️ Gephi Streaming &amp; Snapshot Sync</h2>
+    <p class="sm muted" style="margin:0 0 12px">Two ways to visualize this database in Gephi: push updates from this server, or let Gephi pull the full graph JSON via the Streaming client URL below.</p>
+    <div class="field"><label>Gephi Pull Stream URL (paste into Gephi → Streaming → Client → Master Server)</label>
+      <div class="row"><input id="gephiPullUrl" class="grow mono" readonly><button class="btn small" onclick="copyGephiUrl()">Copy</button></div>
+    </div>
+    <p class="tiny muted" style="margin:8px 0 0">The stream contains nodes (users) and directed follow edges from the SQLite DB. In Gephi choose JSON format and connect to the URL. Live updates are pushed automatically during crawls when enabled.</p>
+  </div>
+  <div class="grid cols-2">
+    <div class="card">
+      <h2 class="blue">Push / Live Configuration</h2>
+      <div class="stack">
+        <label class="check"><input id="gephi_enabled" type="checkbox"> Enable live push to Gephi while crawling</label>
+        <div class="grid cols-3" style="gap:10px">
+          <div class="field" style="grid-column:span 2"><label>Gephi host / PC address</label><input id="gephi_host" type="text" placeholder="127.0.0.1"></div>
+          <div class="field"><label>Port</label><input id="gephi_port" type="number" min="1" max="65535" placeholder="8080"></div>
+        </div>
+        <div class="field"><label>Workspace</label><input id="gephi_workspace" type="text" placeholder="workspace1"></div>
+        <div class="row"><button class="btn primary" onclick="saveSettings()">💾 Save Gephi settings</button></div>
+        <div class="row">
+          <button class="btn cyan" onclick="gephiAction('test')">🔌 Test connection</button>
+          <button class="btn cyan" onclick="gephiAction('push')">📤 Push full DB snapshot</button>
+          <button class="btn danger" onclick="gephiAction('clear')">🧹 Clear workspace</button>
+        </div>
+        <div id="gephiResult" class="inline-result">No Gephi action yet.</div>
+      </div>
+    </div>
+    <div class="card">
+      <h2 class="purple">How it works</h2>
+      <div class="stack sm muted">
+        <p style="margin:0"><strong style="color:var(--text)">Pull (recommended):</strong> Start Gephi with the Graph Streaming plugin, open Streaming → Client, choose JSON, and connect to the URL on the left. Gephi imports every node and edge from SQLite.</p>
+        <p style="margin:0"><strong style="color:var(--text)">Push snapshot:</strong> Click “Push full DB snapshot” to send all current nodes/edges to Gephi's Master Server at <span class="mono">http://host:port/workspace/?operation=updateGraph</span>.</p>
+        <p style="margin:0"><strong style="color:var(--text)">Live streaming:</strong> When enabled, newly discovered profiles and follow edges are pushed in batches during crawls.</p>
+        <p style="margin:0"><strong style="color:var(--text)">Clear workspace:</strong> Sends <span class="mono">clear</span> for the configured workspace to remove all nodes/edges before a fresh import.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ===================== DISCORD ===================== -->
+<section class="page hidden" id="page-discord">
+  <div id="discordDisabled" class="caveat hidden">Discord plugin is disabled. Enable it in Settings → Modular Plugins to use webhooks, bot commands and logs.</div>
+  <div class="grid cols-2">
+    <div class="card">
+      <h2 class="blue">💬 Webhook &amp; Bot Delivery</h2>
+      <div class="stack">
+        <label class="check"><input id="discord_enabled" type="checkbox"> Enable Discord notifications</label>
+        <div class="field"><label>Webhook URL</label><input id="discord_webhook_url" type="password" placeholder="https://discord.com/api/webhooks/…" autocomplete="off"></div>
+        <div class="field"><label>Bot token (optional, for 2-way chat commands)</label><input id="discord_bot_token" type="password" placeholder="Discord bot token" autocomplete="off"></div>
+        <div class="field"><label>Bot channel ID (for reading chat commands &amp; posting replies)</label><input id="discord_channel_id" type="text" placeholder="123456789012345678"></div>
+        <div class="row">
+          <label class="check"><input id="discord_commands_enabled" type="checkbox"> Commands enabled</label>
+          <label class="check"><input id="discord_periodic_enabled" type="checkbox"> Periodic progress embeds</label>
+        </div>
+        <div class="grid cols-3" style="gap:10px">
+          <div class="field"><label>Command prefix</label><input id="discord_command_prefix" type="text" placeholder="/duo"></div>
+          <div class="field"><label>Periodic seconds (≥15)</label><input id="discord_periodic_secs" type="number" min="15" placeholder="120"></div>
+          <div class="field"><label>Periodic profile step</label><input id="discord_periodic_profiles" type="number" min="1" placeholder="50"></div>
+        </div>
+        <div class="field"><label>Log forwarding level</label>
+          <select id="discord_log_level">
+            <option value="off">Off — no logs forwarded</option>
+            <option value="errors">Errors only</option>
+            <option value="milestones">Milestones &amp; errors (recommended)</option>
+            <option value="normal">Normal + milestones</option>
+            <option value="verbose">Verbose — everything</option>
+          </select>
+        </div>
+        <div class="row"><button class="btn primary" onclick="saveSettings()">💾 Save Discord settings</button></div>
+        <div class="row">
+          <button class="btn cyan" onclick="discordAction('test')">🔌 Test connection</button>
+          <button class="btn cyan" onclick="discordAction('status')">📊 Send live status</button>
+          <button class="btn cyan" onclick="discordAction('sync')">⚡ Sync slash commands</button>
+        </div>
+        <div id="discordResult" class="inline-result">No Discord action yet.</div>
+      </div>
+    </div>
+    <div class="card">
+      <h2 class="purple">🤖 Command Console</h2>
+      <p class="sm muted" style="margin:0 0 10px">Run any bot command through the API to test replies. Commands are also handled from Discord slash commands, bot gateway messages on the configured channel, and REST polling.</p>
+      <div class="row" style="margin-bottom:10px">
+        <input id="discordCmdInput" class="grow mono" placeholder="/duo status" onkeydown="if(event.key==='Enter')runDiscordCommand()">
+        <button class="btn primary" onclick="runDiscordCommand()">Run</button>
+      </div>
+      <div class="row" style="margin-bottom:10px">
+        <button class="btn small" onclick="quickCmd('help')">help</button>
+        <button class="btn small" onclick="quickCmd('status')">status</button>
+        <button class="btn small" onclick="quickCmd('start')">start</button>
+        <button class="btn small" onclick="quickCmd('stop')">stop</button>
+        <button class="btn small" onclick="quickCmd('depth 2')">depth 2</button>
+        <button class="btn small" onclick="quickCmd('order bfs')">order…</button>
+      </div>
+      <div id="discordCommandResult" class="inline-result" style="min-height:120px">Command output will appear here.</div>
+      <details style="margin-top:12px">
+        <summary class="sm" style="cursor:pointer;font-weight:700">Available commands</summary>
+        <div class="code" style="margin-top:8px">/duo status              Live telemetry, cluster speeds &amp; DB totals
+/duo start [username]    Start a new crawl
+/duo resume              Resume saved crawl checkpoint
+/duo stop                Stop crawl and save checkpoint
+/duo depth &lt;N|off&gt;       Set max depth
+/duo profiles &lt;N|off&gt;    Set max profiles
+/duo threads &lt;1-128&gt;     Set parallel workers
+/duo infinite &lt;on|off&gt;   Toggle infinite crawl
+/duo skip &lt;on|off&gt;       Toggle skipping scanned accounts
+/duo mode &lt;both|followers|following&gt;
+/duo order &lt;bfs|dfs|fifo|random&gt;
+/duo periodic &lt;on|off|seconds&gt; [profiles]
+/duo loglevel &lt;off|errors|milestones|normal|verbose&gt;
+/duo user &lt;username&gt;     Inspect a profile &amp; courses
+/duo gephi               Push full SQLite snapshot to Gephi
+/duo backfill            Backfill frontier profiles/streaks</div>
+      </details>
+    </div>
+  </div>
+</section>
+
+<!-- ===================== CLUSTER ===================== -->
+<section class="page hidden" id="page-cluster">
+  <div id="clusterDisabled" class="caveat hidden">Cluster plugin is disabled. Enable it in Settings → Modular Plugins.</div>
+  <div class="grid cols-2">
+    <div class="card">
+      <h2>🌐 Cluster Configuration</h2>
+      <div class="stack">
+        <div class="field"><label>Node role</label>
+          <select id="cluster_mode">
+            <option value="primary">Primary Server (master SQLite DB &amp; coordinator)</option>
+            <option value="worker">Worker Node (executes leased batches)</option>
+          </select>
+        </div>
+        <div class="field"><label>Primary server URL (used by workers)</label><input id="cluster_primary_url" type="text" placeholder="http://100.x.y.z:8000"></div>
+        <div class="grid cols-2" style="gap:10px">
+          <div class="field"><label>Node display name</label><input id="cluster_node_name" type="text" placeholder="my-node"></div>
+          <div class="field"><label>Shared secret (optional)</label><input id="cluster_secret" type="password" placeholder="optional" autocomplete="off"></div>
+        </div>
+        <div class="grid cols-2" style="gap:10px">
+          <div class="field"><label>Batch / lease size</label><input id="cluster_batch_size" type="number" min="1" max="500" placeholder="32"></div>
+          <div class="field"><label>Lease TTL (seconds)</label><input id="cluster_lease_ttl_secs" type="number" min="10" max="3600" placeholder="90"></div>
+        </div>
+        <div class="row"><button class="btn primary" onclick="saveSettings()">💾 Save cluster settings</button></div>
+        <div class="row">
+          <button class="btn cyan" onclick="testCluster()">🔌 Test primary connection</button>
+          <button class="btn amber" onclick="clusterAction('wake')">☀️ Wake worker / start</button>
+          <button class="btn" onclick="clusterAction('sleep')">🌙 Put worker to sleep</button>
+        </div>
+        <div id="clusterResult" class="inline-result">No cluster action yet.</div>
+      </div>
+    </div>
+    <div class="card">
+      <h2 class="blue">📡 Live Cluster Telemetry</h2>
+      <div id="clusterTelemetry" class="grid cols-2" style="gap:10px"></div>
+      <div class="table-wrap" style="margin-top:12px;max-height:320px">
+        <table>
+          <thead><tr><th>Node</th><th>Address</th><th>Crawled</th><th>Rate/min</th><th>In flight</th><th>Status</th></tr></thead>
+          <tbody id="clusterWorkersBody"><tr><td colspan="6" class="muted">No workers connected yet.</td></tr></tbody>
+        </table>
+      </div>
+      <p class="tiny muted" style="margin:10px 0 0">Primary nodes own the DB/queue and expose <span class="mono">/api/cluster/lease</span> and <span class="mono">/api/cluster/submit</span>. Workers poll for batches, crawl concurrently and submit results. Primary automatically wakes workers at crawl start and puts them to standby at stop.</p>
+    </div>
+  </div>
+</section>
+<!-- ===================== SETTINGS ===================== -->
+<section class="page hidden" id="page-settings">
+  <div class="card">
+    <h2 class="purple">🧩 Modular Plugins</h2>
+    <p class="sm muted" style="margin:0 0 12px">Toggle features on or off. Disabled plugins shut down their API endpoints, UI panels and background tasks immediately.</p>
+    <div id="pluginList" class="grid cols-2"></div>
+  </div>
+
+  <div class="grid cols-2">
+    <div class="card">
+      <h2>🔐 Authentication &amp; Storage</h2>
+      <div class="stack">
+        <div class="field">
+          <label>Duolingo JWT token (leave blank to keep current)</label>
+          <div class="row">
+            <input id="jwt_token" type="password" class="grow" placeholder="Paste jwt_token cookie value…" autocomplete="off">
+            <button class="btn small" type="button" onclick="toggleJwt()">👁 Show</button>
+          </div>
+          <div id="jwtMasked" class="tiny muted" style="margin-top:4px"></div>
+        </div>
+        <div class="field"><label>SQLite database filename (inside data directory)</label><input id="db_filename" type="text" placeholder="duolingo_network.db"></div>
+        <p class="tiny muted" style="margin:0">Social endpoints require authentication. Profile lookups use the public username endpoint. The stored JWT is never returned by the API — only a masked preview.</p>
+        <div class="row">
+          <button class="btn primary" onclick="saveSettings()">💾 Save all settings</button>
+          <button class="btn" onclick="loadSettings(true)">↻ Reload current</button>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <h2 class="amber">📦 Settings Import / Export / Reset</h2>
+      <div class="stack">
+        <p class="sm muted" style="margin:0">Download a portable JSON settings file (credentials excluded), import a previously exported file on another machine, or reset everything to defaults while preserving this node's JWT, node name and DB filename.</p>
+        <div class="row">
+          <button class="btn cyan" onclick="exportSettings()">⬇ Export settings JSON</button>
+          <button class="btn amber" onclick="document.getElementById('importFile').click()">⬆ Import settings JSON</button>
+          <input id="importFile" type="file" accept="application/json,.json" class="hidden" onchange="importSettings(event)">
+        </div>
+        <div class="row">
+          <label class="check"><input id="importPreserveNode" type="checkbox" checked> Preserve this node's name on import</label>
+          <select id="importOverrideRole" style="width:auto;padding:5px 8px">
+            <option value="">Keep imported role</option>
+            <option value="primary">Force Primary on import</option>
+            <option value="worker">Force Worker on import</option>
+          </select>
+        </div>
+        <button class="btn danger" style="width:fit-content" onclick="resetSettings()">♻️ Reset to defaults</button>
+        <div id="settingsResult" class="inline-result">Settings are saved across every panel.</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="grid cols-3">
+    <div class="card">
+      <h2>🕷️ Crawl Defaults</h2>
+      <div class="row between"><span class="sm muted">Target / direction / order / limits</span><button class="btn small cyan" onclick="switchTab('crawler')">Open Crawler →</button></div>
+      <p class="tiny muted" style="margin:10px 0 0">Crawl controls live in the Crawler tab and are saved together with all settings via “Save all settings”.</p>
+    </div>
+    <div class="card">
+      <h2>🕸️ Gephi Defaults</h2>
+      <div class="row between"><span class="sm muted">Push, live stream and pull URL</span><button class="btn small cyan" onclick="switchTab('gephi')">Open Gephi →</button></div>
+      <p class="tiny muted" style="margin:10px 0 0">Host, port, workspace and live toggle are in the Gephi tab.</p>
+    </div>
+    <div class="card">
+      <h2>💬 Discord Defaults</h2>
+      <div class="row between"><span class="sm muted">Webhook, bot, slash commands</span><button class="btn small cyan" onclick="switchTab('discord')">Open Discord →</button></div>
+      <p class="tiny muted" style="margin:10px 0 0">Delivery, bot tokens and logging are in the Discord tab.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ===================== HELP ===================== -->
+<section class="page hidden" id="page-help">
+  <div class="grid cols-2">
+    <div class="card">
+      <h2 class="blue">📚 HTTP API Reference</h2>
+      <div class="code">GET  /healthz                         Health check
+GET  /api/status?since=N               Status, stats, cluster, plugins, logs
+GET/POST /api/settings                 Read masked settings / update
+GET  /api/settings/export              Download settings JSON
+POST /api/settings/import              Import settings JSON
+POST /api/settings/reset               Reset settings to defaults
+GET  /api/plugins                      List plugin states
+POST /api/plugins/toggle               {id, enabled}
+GET  /api/logs?since=N                 Incremental logs
+POST /api/logs/clear                   Clear log buffer
+GET  /api/client-ip                    Client IP as seen by server
+POST /api/crawl/start                  Start new crawl
+POST /api/crawl/resume                 Resume checkpoint
+POST /api/crawl/stop                   Stop &amp; save checkpoint
+POST /api/crawl/backfill               Backfill frontier profiles/streaks
+POST /api/db/clear                     Clear DB when stopped
+GET  /api/profile?username=X           Profile lookup (live + DB fallback)
+GET  /api/profile/:username            Same
+GET  /api/export/{csv,json,graphml,gexf,html}
+GET  /api/gephi/stream                 Gephi pull stream JSON
+POST /api/gephi/{test,push,clear}      Gephi actions
+POST /api/cluster/lease                Worker lease request
+POST /api/cluster/submit               Worker result submission
+POST /api/cluster/{wake,sleep,test}    Cluster controls
+POST /api/discord/{test,status,sync-commands,command,webhook-test}
+POST /api/discord/status               Send live status embed</div>
+    </div>
+    <div class="card">
+      <h2 class="amber">🛠️ CLI / Docker / Headless</h2>
+      <div class="code">./duo-crawler --data-dir ./data
+  --host 0.0.0.0 --port 8000
+  --headless                no browser / API still served
+  --autostart               start crawl or worker on boot
+  --start-username DuoOwl
+
+Environment variables:
+  DUO_DATA_DIR, DUO_HOST, DUO_PORT
+  DUO_HEADLESS, DUO_AUTOSTART, DUO_START_USERNAME
+  DUO_JWT_TOKEN
+  DUO_USE_SIMULATION=1
+  DUO_PLUGIN_CLUSTER=1
+  DUO_PLUGIN_GEPHI=1
+  DUO_PLUGIN_DISCORD=1
+  DUO_PLUGIN_VIEWER=1
+  DUO_PLUGIN_EXPORTS=1
+
+Docker Compose:
+  docker compose up --build -d
+  # UI: http://localhost:8015</div>
+      <p class="tiny muted" style="margin-top:10px">A Python reference implementation lives in <span class="mono">python-example/</span>. This Rust build is a feature-complete, faster implementation with an embedded zero-build UI.</p>
+    </div>
+    <div class="card" style="grid-column:1/-1">
+      <h2>💡 Crawling Tips</h2>
+      <div class="grid cols-3 sm muted" style="gap:14px">
+        <div><strong style="color:var(--text)">Simulation first.</strong><br>Enable Simulation mode to test crawl controls, Gephi, Discord commands and exports without touching Duolingo or needing a JWT.</div>
+        <div><strong style="color:var(--text)">Skip scanned.</strong><br>When enabled, previously crawled accounts are passed over instantly while their cached edges are still used to discover new profiles at greater depth.</div>
+        <div><strong style="color:var(--text)">Resume safely.</strong><br>Stopping saves the frontier queue and visited set to SQLite. Resume continues from the checkpoint; new crawl starts from the configured username.</div>
+      </div>
+    </div>
+  </div>
+</section>
+</main>
 <script>
+'use strict';
 let lastLogSeq = 0;
-let logs = [];
-let logsInFlight = false;
-let statusInFlight = false;
+let logLines = [];
+let latestStatus = null;
+let currentSettings = null;
+let pluginsCache = [];
+let pluginSignature = '';
+let modalResolve = null;
+let saveTimer = null;
+let profileHistory = [];
+let historyIndex = -1;
+let profileData = null;
+let profileSubtab = 'overview';
+let friendTab = 'following';
 
-function showTab(name){
-  for(const t of ['logs','profile','cluster','help']){
-    document.getElementById('tab-'+t).classList.toggle('active', t===name);
-    document.getElementById('panel-'+t).classList.toggle('hidden', t!==name);
+const $ = id => document.getElementById(id);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt = n => Number(n || 0).toLocaleString();
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts });
+  let data = {};
+  try { data = await res.json(); } catch (_) {}
+  if (!res.ok || data.ok === false) {
+    throw new Error(data.message || data.error || ('HTTP ' + res.status));
+  }
+  return data;
+}
+
+function toast(msg, type = 'ok') {
+  const box = $('toasts');
+  const el = document.createElement('div');
+  el.className = 'toast ' + type;
+  el.textContent = msg;
+  box.appendChild(el);
+  setTimeout(() => { el.style.opacity = '0'; el.style.transform = 'translateY(6px)'; }, 3600);
+  setTimeout(() => el.remove(), 4100);
+}
+
+function confirmDialog(title, body, okLabel = 'Confirm') {
+  $('modalTitle').textContent = title;
+  $('modalBody').textContent = body;
+  $('modalOk').textContent = okLabel;
+  $('modalRoot').classList.remove('hidden');
+  return new Promise(resolve => { modalResolve = resolve; });
+}
+function closeModal(val) {
+  $('modalRoot').classList.add('hidden');
+  if (modalResolve) { const r = modalResolve; modalResolve = null; r(val); }
+}
+
+function switchTab(tab) {
+  document.querySelectorAll('#nav .nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  document.querySelectorAll('main .page').forEach(p => p.classList.toggle('hidden', p.id !== 'page-' + tab));
+  if (tab === 'settings') loadSettings(false);
+  if (tab === 'gephi') updateGephiUrl();
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+function applyPluginVisibility(plugins) {
+  const enabled = {};
+  (plugins || []).forEach(p => enabled[p.id] = !!p.enabled);
+  const on = id => enabled[id] !== false;
+  $('viewerDisabled').classList.toggle('hidden', on('viewer'));
+  $('discordDisabled').classList.toggle('hidden', on('discord'));
+  $('clusterDisabled').classList.toggle('hidden', on('cluster'));
+  const gp = $('gephiDisabled'); if (gp) gp.classList.toggle('hidden', on('gephi'));
+  $('exportRow').classList.toggle('hidden', !on('exports'));
+  $('exportRow').style.opacity = on('exports') ? '1' : '.4';
+}
+
+function renderPlugins(plugins) {
+  if (!Array.isArray(plugins)) return;
+  const sig = JSON.stringify(plugins.map(p => [p.id, p.enabled]));
+  if (sig === pluginSignature) { applyPluginVisibility(plugins); return; }
+  pluginSignature = sig;
+  pluginsCache = plugins;
+  $('pluginList').innerHTML = plugins.map(p => `
+    <div class="plugin-card ${p.enabled ? '' : 'disabled'}" data-plugin-card="${esc(p.id)}">
+      <div class="ico">${esc(p.icon || '🧩')}</div>
+      <div class="grow">
+        <div class="row between">
+          <strong style="font-size:13px">${esc(p.name)}</strong>
+          <label class="check"><input type="checkbox" id="plugin_${esc(p.id)}" ${p.enabled ? 'checked' : ''} onchange="togglePlugin('${esc(p.id)}', this.checked)"> Enabled</label>
+        </div>
+        <p class="tiny muted" style="margin:4px 0">${esc(p.description || '')}</p>
+        <div class="row">
+          <span class="badge ${p.enabled ? 'on' : 'off'}">${p.enabled ? 'ENABLED' : 'DISABLED'}</span>
+          <span class="tiny dim mono">${esc(p.setting_key || '')}</span>
+          <span class="tiny dim mono">${esc(p.env_var || '')}</span>
+        </div>
+      </div>
+    </div>`).join('');
+  $('pluginQuickRow').innerHTML = plugins.map(p => `
+    <label class="check badge ${p.enabled ? 'on' : 'off'}" title="${esc(p.description || '')}" style="cursor:pointer">
+      <input type="checkbox" data-quick-plugin="${esc(p.id)}" ${p.enabled ? 'checked' : ''} onchange="togglePlugin('${esc(p.id)}', this.checked)"> ${esc(p.icon || '')} ${esc(p.id)}
+    </label>`).join('');
+  applyPluginVisibility(plugins);
+}
+
+async function togglePlugin(id, enabled) {
+  try {
+    const j = await api('/api/plugins/toggle', { method: 'POST', body: JSON.stringify({ id, enabled }) });
+    renderPlugins(j.plugins);
+    if (j.settings) currentSettings = Object.assign({}, currentSettings || {}, j.settings);
+    toast(`Plugin '${id}' ${enabled ? 'enabled' : 'disabled'}`, 'ok');
+  } catch (e) {
+    toast(e.message, 'err');
+    pluginSignature = '';
+    loadSettings(false);
   }
 }
-function esc(s){ return (s??'').toString().replace(/[&<>"']/g, c=>({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c])); }
 
-async function api(path, opts={}){
-  const r = await fetch(path, {headers:{'Content-Type':'application/json'}, ...opts});
-  const t = await r.text();
-  let j; try{ j = JSON.parse(t); } catch { j = {ok:false,error:t}; }
-  if(!r.ok) throw new Error(j.error || j.message || ('HTTP '+r.status));
-  return j;
+function updateGephiUrl() {
+  const input = $('gephiPullUrl');
+  if (input) input.value = window.location.origin + '/api/gephi/stream';
+}
+function copyGephiUrl() {
+  const input = $('gephiPullUrl');
+  if (!input.value) updateGephiUrl();
+  navigator.clipboard?.writeText(input.value).then(() => toast('Gephi pull URL copied')).catch(() => { input.select(); document.execCommand('copy'); toast('Gephi pull URL copied'); });
 }
 
-async function refreshStatus(){
-  if(statusInFlight) return;
-  statusInFlight = true;
-  try{
-    const j = await api('/api/status');
-    const s = j.status;
-    document.getElementById('runDot').className = 'dot ' + (s.running ? 'on':'off');
-    document.getElementById('runText').textContent = s.running ? (s.paused ? 'Paused':'Running') : 'Idle';
-    document.getElementById('modeText').textContent = s.mode || 'primary';
-    document.getElementById('lastUser').textContent = s.last_user || '-';
-    document.getElementById('stRun').textContent = s.crawled_this_run ?? 0;
-    document.getElementById('stUsers').textContent = s.stats?.users ?? 0;
-    document.getElementById('stEdges').textContent = s.stats?.edges ?? 0;
-    document.getElementById('stQueue').textContent = s.checkpoint?.queue_count ?? s.queue_size ?? 0;
-    renderCluster(s.workers||[]);
-  }catch(e){ /* ignore transient */ }
-  finally{ statusInFlight = false; }
+function toggleJwt() {
+  const el = $('jwt_token');
+  el.type = el.type === 'password' ? 'text' : 'password';
 }
 
-async function refreshLogs(){
-  if(logsInFlight) return;
-  logsInFlight = true;
-  try{
-    const j = await api('/api/logs?since='+lastLogSeq);
-    const newLogs = j.logs || [];
-    let changed = false;
-    for(const l of newLogs){
-      if(l.seq <= lastLogSeq) continue;
-      logs.push(l); lastLogSeq = l.seq; changed = true;
-    }
-    if(changed){
-      if(logs.length>1500) logs = logs.slice(-1200);
+function populateSettings(s) {
+  if (!s) return;
+  currentSettings = Object.assign({}, s);
+  $('start_username').value = s.start_username || '';
+  $('workers').value = s.workers ?? 16;
+  document.querySelectorAll('input[name="crawl_direction"]').forEach(r => r.checked = (r.value === (s.crawl_direction || 'both')));
+  $('crawl_order').value = s.crawl_order || 'bfs';
+  $('request_delay_ms').value = s.request_delay_ms ?? 0;
+  $('skip_scanned').checked = !!s.skip_scanned;
+  $('use_simulation').checked = !!s.use_simulation;
+  $('use_depth_limit').checked = s.max_depth !== null && s.max_depth !== undefined;
+  $('max_depth').value = s.max_depth ?? '';
+  $('use_profiles_limit').checked = s.max_profiles !== null && s.max_profiles !== undefined;
+  $('max_profiles').value = s.max_profiles ?? '';
+  $('infinite').checked = !!s.infinite;
+  $('jwt_token').value = '';
+  $('jwtMasked').textContent = s.jwt_token_masked ? ('Stored token: ' + s.jwt_token_masked) : 'No JWT token stored.';
+  $('db_filename').value = s.db_filename || 'duolingo_network.db';
+  $('gephi_enabled').checked = !!s.gephi_enabled;
+  $('gephi_host').value = s.gephi_host || '';
+  $('gephi_port').value = s.gephi_port ?? 8080;
+  $('gephi_workspace').value = s.gephi_workspace || 'workspace1';
+  $('discord_enabled').checked = !!s.discord_enabled;
+  $('discord_webhook_url').value = s.discord_webhook_url || '';
+  $('discord_bot_token').value = s.discord_bot_token || '';
+  $('discord_channel_id').value = s.discord_channel_id || '';
+  $('discord_commands_enabled').checked = !!s.discord_commands_enabled;
+  $('discord_command_prefix').value = s.discord_command_prefix || '/duo';
+  $('discord_periodic_enabled').checked = !!s.discord_periodic_enabled;
+  $('discord_periodic_secs').value = s.discord_periodic_secs ?? 120;
+  $('discord_periodic_profiles').value = s.discord_periodic_profiles ?? 50;
+  $('discord_log_level').value = s.discord_log_level || 'milestones';
+  $('cluster_mode').value = s.cluster_mode || 'primary';
+  $('cluster_primary_url').value = s.cluster_primary_url || '';
+  $('quick_primary_url').value = s.cluster_primary_url || '';
+  $('cluster_node_name').value = s.cluster_node_name || '';
+  $('cluster_secret').value = s.cluster_secret || '';
+  $('cluster_batch_size').value = s.cluster_batch_size ?? 32;
+  $('cluster_lease_ttl_secs').value = s.cluster_lease_ttl_secs ?? 90;
+  updateCrawlerHints();
+  updateGephiUrl();
+}
+
+function updateCrawlerHints() {
+  const sim = $('use_simulation')?.checked;
+  $('crawlerSimBanner').classList.toggle('hidden', !sim);
+  $('simPill').classList.toggle('hidden', !sim);
+  const mode = $('cluster_mode')?.value || 'primary';
+  $('quickRoleBadge').textContent = mode.toUpperCase();
+  $('workerModeBanner').classList.toggle('hidden', mode !== 'worker');
+  updateRuleSummary();
+}
+
+function updateRuleSummary() {
+  const el = $('ruleSummary');
+  if (!el) return;
+  if ($('infinite').checked) { el.textContent = '♾️ Infinite crawl — ignores depth and profile limits; runs until stopped (checkpoint saved).'; return; }
+  const parts = [];
+  if ($('use_depth_limit').checked) parts.push('Depth ' + ($('max_depth').value || '?'));
+  if ($('use_profiles_limit').checked) parts.push(( $('max_profiles').value || '?') + ' profiles');
+  el.textContent = parts.length ? ('Active rule: stop after ' + parts.join(' OR ') + ' (whichever comes first).') : 'No limits configured — crawl continues until the queue is exhausted or you stop it.';
+}
+
+function collectSettings() {
+  const s = Object.assign({}, currentSettings || {});
+  delete s.jwt_token_masked;
+  s.start_username = $('start_username').value.trim();
+  const dir = document.querySelector('input[name="crawl_direction"]:checked');
+  s.crawl_direction = dir ? dir.value : 'both';
+  s.crawl_order = $('crawl_order').value;
+  s.workers = parseInt($('workers').value) || 16;
+  s.request_delay_ms = Math.max(0, parseInt($('request_delay_ms').value) || 0);
+  s.skip_scanned = $('skip_scanned').checked;
+  s.use_simulation = $('use_simulation').checked;
+  s.infinite = $('infinite').checked;
+  s.max_depth = $('use_depth_limit').checked ? Math.max(1, parseInt($('max_depth').value) || 1) : null;
+  s.max_profiles = $('use_profiles_limit').checked ? Math.max(1, parseInt($('max_profiles').value) || 1) : null;
+  s.jwt_token = $('jwt_token').value.trim();
+  s.db_filename = $('db_filename').value.trim();
+  pluginsCache.forEach(p => { const cb = $('plugin_' + p.id); if (cb) s[p.setting_key] = cb.checked; });
+  s.gephi_enabled = $('gephi_enabled').checked;
+  s.gephi_host = $('gephi_host').value.trim();
+  s.gephi_port = Math.max(1, parseInt($('gephi_port').value) || 8080);
+  s.gephi_workspace = $('gephi_workspace').value.trim() || 'workspace1';
+  s.discord_enabled = $('discord_enabled').checked;
+  s.discord_webhook_url = $('discord_webhook_url').value.trim();
+  s.discord_bot_token = $('discord_bot_token').value.trim();
+  s.discord_channel_id = $('discord_channel_id').value.trim();
+  s.discord_commands_enabled = $('discord_commands_enabled').checked;
+  s.discord_command_prefix = $('discord_command_prefix').value.trim() || '/duo';
+  s.discord_periodic_enabled = $('discord_periodic_enabled').checked;
+  s.discord_periodic_secs = Math.max(15, parseInt($('discord_periodic_secs').value) || 120);
+  s.discord_periodic_profiles = Math.max(1, parseInt($('discord_periodic_profiles').value) || 50);
+  s.discord_log_level = $('discord_log_level').value;
+  s.cluster_mode = $('cluster_mode').value;
+  s.cluster_primary_url = $('cluster_primary_url').value.trim();
+  s.cluster_node_name = $('cluster_node_name').value.trim();
+  s.cluster_secret = $('cluster_secret').value;
+  s.cluster_batch_size = Math.max(1, parseInt($('cluster_batch_size').value) || 32);
+  s.cluster_lease_ttl_secs = Math.max(10, parseInt($('cluster_lease_ttl_secs').value) || 90);
+  return s;
+}
+
+async function loadSettings(showToast) {
+  try {
+    const j = await api('/api/settings');
+    populateSettings(j.settings);
+    renderPlugins(j.plugins);
+    if (showToast) toast('Reloaded settings from server');
+  } catch (e) {
+    toast('Settings load failed: ' + e.message, 'err');
+  }
+}
+
+async function saveSettings(silent = false) {
+  try {
+    const j = await api('/api/settings', { method: 'POST', body: JSON.stringify(collectSettings()) });
+    currentSettings = Object.assign({}, currentSettings || {}, j.settings);
+    renderPlugins(j.plugins);
+    $('jwtMasked').textContent = j.settings.jwt_token_masked ? ('Stored token: ' + j.settings.jwt_token_masked) : 'No JWT token stored.';
+    updateCrawlerHints();
+    if (!silent) toast('Settings saved', 'ok');
+    return j.settings;
+  } catch (e) {
+    toast('Save failed: ' + e.message, 'err');
+    throw e;
+  }
+}
+
+function scheduleSave() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(async () => {
+    try { await saveSettings(true); toast('Settings saved', 'ok'); } catch (_) {}
+  }, 300);
+}
+
+function exportSettings() { window.location.href = '/api/settings/export'; }
+
+async function importSettings(ev) {
+  const file = ev.target.files && ev.target.files[0];
+  ev.target.value = '';
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    const body = Object.assign({}, parsed, {
+      preserve_node_name: $('importPreserveNode').checked,
+      override_cluster_mode: $('importOverrideRole').value
+    });
+    const j = await api('/api/settings/import', { method: 'POST', body: JSON.stringify(body) });
+    $('settingsResult').textContent = '✅ ' + (j.message || 'Settings imported');
+    populateSettings(j.settings);
+    renderPlugins(j.plugins);
+    toast(j.message || 'Settings imported', 'ok');
+    pollStatus();
+  } catch (e) {
+    $('settingsResult').textContent = '❌ ' + e.message;
+    toast('Import failed: ' + e.message, 'err');
+  }
+}
+
+async function resetSettings() {
+  if (!await confirmDialog('Reset settings?', 'All settings return to defaults. Your stored JWT, node name and DB filename are preserved.', 'Reset settings')) return;
+  try {
+    const j = await api('/api/settings/reset', { method: 'POST' });
+    $('settingsResult').textContent = '✅ ' + (j.message || 'Settings reset');
+    populateSettings(j.settings);
+    renderPlugins(j.plugins);
+    toast('Settings reset to defaults', 'warn');
+    pollStatus();
+  } catch (e) {
+    $('settingsResult').textContent = '❌ ' + e.message;
+    toast(e.message, 'err');
+  }
+}
+async function startCrawl() {
+  try { await saveSettings(true); const j = await api('/api/crawl/start', { method: 'POST' }); toast(j.message || 'Crawl started'); pollStatus(); }
+  catch (e) { toast(e.message, 'err'); }
+}
+async function resumeCrawl() {
+  try { await saveSettings(true); const j = await api('/api/crawl/resume', { method: 'POST' }); toast(j.message || 'Crawl resumed'); pollStatus(); }
+  catch (e) { toast(e.message, 'err'); }
+}
+async function stopCrawl() {
+  try { const j = await api('/api/crawl/stop', { method: 'POST' }); toast(j.message || 'Stop requested', 'warn'); pollStatus(); }
+  catch (e) { toast(e.message, 'err'); }
+}
+async function startBackfill() {
+  try { await saveSettings(true); const j = await api('/api/crawl/backfill', { method: 'POST' }); toast(j.message || 'Backfill started', 'warn'); pollStatus(); }
+  catch (e) { toast(e.message, 'err'); }
+}
+async function clearDb() {
+  if (!await confirmDialog('Clear SQLite database?', 'This permanently deletes every stored profile, follow edge, checkpoint and queue in the crawler database. The Gephi live tracker is reset too.', 'Clear database')) return;
+  try { const j = await api('/api/db/clear', { method: 'POST' }); logLines = []; renderLogs(); toast(j.message || 'Database cleared', 'warn'); pollStatus(); }
+  catch (e) { toast(e.message, 'err'); }
+}
+async function clearLogs() {
+  try { await api('/api/logs/clear', { method: 'POST' }); logLines = []; renderLogs(); toast('Activity logs cleared'); }
+  catch (e) { toast(e.message, 'err'); }
+}
+
+async function pollStatus() {
+  try {
+    const j = await api('/api/status?since=' + lastLogSeq);
+    latestStatus = j;
+    if (j.settings && !currentSettings) populateSettings(j.settings);
+    renderPlugins(j.plugins);
+    renderStatus(j);
+    if (Array.isArray(j.logs) && j.logs.length) {
+      logLines.push(...j.logs);
+      if (logLines.length > 4000) logLines = logLines.slice(-4000);
+      for (const l of j.logs) if (l.seq > lastLogSeq) lastLogSeq = l.seq;
       renderLogs();
     }
-  }catch(e){}
-  finally{ logsInFlight = false; }
-}
-function renderLogs(){
-  const el = document.getElementById('logs');
-  el.innerHTML = logs.map(l=>`<div class="log ${esc(l.level)}"><span class="ts">[${esc(l.ts.replace('T',' ').replace('Z',''))}]</span> <span class="lvl">${esc(l.level.toUpperCase())}</span> — ${esc(l.msg)}</div>`).join('');
-  el.scrollTop = el.scrollHeight;
-}
-function clearLogsUi(){ logs=[]; renderLogs(); }
-
-async function loadSettings(){
-  const j = await api('/api/settings');
-  const s = j.settings || {};
-  const set = (id,val)=>{ const el=document.getElementById(id); if(!el) return; if(el.tagName==='SELECT') el.value = String(val); else el.value = (val ?? ''); };
-  set('start_username', s.start_username);
-  set('cluster_mode', s.cluster_mode);
-  set('crawl_direction', s.crawl_direction);
-  set('crawl_order', s.crawl_order);
-  set('max_depth', s.max_depth ?? '');
-  set('max_profiles', s.max_profiles ?? '');
-  set('workers', s.workers);
-  set('request_delay_ms', s.request_delay_ms);
-  set('skip_scanned', s.skip_scanned);
-  set('infinite', s.infinite);
-  document.getElementById('jwtMasked').textContent = s.jwt_token_masked ? ('Stored token: '+s.jwt_token_masked+' (leave blank to keep existing)') : '';
-  set('cluster_primary_url', s.cluster_primary_url);
-  set('cluster_node_name', s.cluster_node_name);
-  set('cluster_secret', s.cluster_secret);
-  set('cluster_batch_size', s.cluster_batch_size);
-  set('discord_enabled', s.discord_enabled);
-  set('discord_webhook_url', s.discord_webhook_url);
-  set('gephi_enabled', s.gephi_enabled);
-  set('gephi_host', s.gephi_host);
-  set('gephi_port', s.gephi_port);
-  set('gephi_workspace', s.gephi_workspace);
-}
-
-function val(id){ return document.getElementById(id).value; }
-function boolVal(id){ return val(id) === 'true'; }
-function numOrNull(id){ const v = val(id).trim(); if(v==='') return null; const n = Number(v); return Number.isFinite(n)? n : null; }
-
-async function saveSettings(silent=false){
-  // We need to send full Settings shape; load current then overlay
-  const cur = (await api('/api/settings')).settings;
-  const s = {...cur};
-  s.start_username = val('start_username').trim();
-  s.cluster_mode = val('cluster_mode');
-  s.crawl_direction = val('crawl_direction');
-  s.crawl_order = val('crawl_order');
-  s.max_depth = numOrNull('max_depth');
-  s.max_profiles = numOrNull('max_profiles');
-  s.workers = Number(val('workers')||16);
-  s.request_delay_ms = Number(val('request_delay_ms')||0);
-  s.skip_scanned = boolVal('skip_scanned');
-  s.infinite = boolVal('infinite');
-  const jwt = val('jwt_token').trim();
-  if(jwt) s.jwt_token = jwt; // else keep existing
-  s.cluster_primary_url = val('cluster_primary_url').trim();
-  s.cluster_node_name = val('cluster_node_name').trim();
-  s.cluster_secret = val('cluster_secret');
-  s.cluster_batch_size = Number(val('cluster_batch_size')||32);
-  s.discord_enabled = boolVal('discord_enabled');
-  s.discord_webhook_url = val('discord_webhook_url').trim();
-  s.gephi_enabled = boolVal('gephi_enabled');
-  s.gephi_host = val('gephi_host').trim();
-  s.gephi_port = Number(val('gephi_port')||8080);
-  s.gephi_workspace = val('gephi_workspace').trim();
-  // preserve plugin toggles from the server instead of forcing them back on
-  if(s.plugin_cluster === undefined) s.plugin_cluster = true;
-  if(s.plugin_discord === undefined) s.plugin_discord = true;
-  if(s.plugin_gephi === undefined) s.plugin_gephi = true;
-  if(s.plugin_exports === undefined) s.plugin_exports = true;
-  await api('/api/settings', {method:'POST', body: JSON.stringify(s)});
-  document.getElementById('jwt_token').value = '';
-  if(!silent){
-    await loadSettings();
-    alert('Settings saved.');
+    if (j.next_cursor && j.next_cursor > lastLogSeq) lastLogSeq = j.next_cursor;
+  } catch (e) {
+    $('runText').textContent = 'Offline';
+    $('runDot').className = 'dot err';
   }
 }
 
-async function startCrawl(){ try{ await saveSettings(true); await api('/api/crawl/start',{method:'POST'}); await refreshAll(); } catch(e){ alert(e.message); } }
-async function resumeCrawl(){ try{ const j=await api('/api/crawl/resume',{method:'POST'}); await refreshAll(); } catch(e){ alert(e.message); } }
-async function stopCrawl(){ try{ const j=await api('/api/crawl/stop',{method:'POST'}); await refreshAll(); } catch(e){ alert(e.message); } }
-async function clearDb(){ if(!confirm('Clear the entire SQLite database? This cannot be undone.')) return; try{ await api('/api/db/clear',{method:'POST'}); await refreshAll(); } catch(e){ alert(e.message); } }
-function exportData(kind){ window.location = '/api/export/' + kind; }
+function fmtElapsed(startedAt) {
+  if (!startedAt) return '';
+  const t = Date.parse(startedAt);
+  if (!Number.isFinite(t)) return '';
+  const secs = Math.max(0, Math.floor((Date.now() - t) / 1000));
+  const h = Math.floor(secs / 3600), m = Math.floor((secs % 3600) / 60), s = secs % 60;
+  return (h ? h + 'h ' : '') + m + 'm ' + s + 's';
+}
 
-async function lookupProfile(){
-  const u = val('lookupUser').trim();
-  if(!u) return;
-  const out = document.getElementById('profileOut');
-  out.innerHTML = '<span class="muted">Loading...</span>';
-  try{
-    const j = await api('/api/profile/' + encodeURIComponent(u));
-    const p = j.profile;
-    if(!p || !p.found){ out.innerHTML = '<span class="muted">Not found.</span>'; return; }
-    const prof = p.profile || {};
-    const courses = (prof.courses||[]).map(c=>`<tr><td>${esc(c.title)}</td><td>${esc(c.learning_language||'')}</td><td>${esc(c.from_language||'')}</td><td>${esc(c.xp)}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No courses</td></tr>';
-    const frows = (p.followers||[]).slice(0,500).map(f=>`<tr><td><a href="#" onclick="quickLookup('${esc(f.username)}');return false;">${esc(f.username)}</a></td><td>${esc(f.display_name||'')}</td><td>${esc(f.total_xp??'')}</td></tr>`).join('') || '<tr><td colspan="3" class="muted">None / not visible</td></tr>';
-    const grows = (p.following||[]).slice(0,500).map(f=>`<tr><td><a href="#" onclick="quickLookup('${esc(f.username)}');return false;">${esc(f.username)}</a></td><td>${esc(f.display_name||'')}</td><td>${esc(f.total_xp??'')}</td></tr>`).join('') || '<tr><td colspan="3" class="muted">None / not visible</td></tr>';
-    out.innerHTML = `
-      <div class="row" style="align-items:flex-start;gap:16px">
-        <div style="flex:1">
-          <div style="font-size:20px;font-weight:800">${esc(prof.display_name || prof.username || '')}</div>
-          <div class="muted">@${esc(prof.username||'')} ${prof.user_id? '• id '+esc(prof.user_id):''}</div>
-          <div style="margin-top:8px">${esc(prof.bio||'')}</div>
-          <div style="margin-top:10px" class="row">
-            <span class="pill">XP: <strong style="margin-left:6px">${esc(prof.total_xp??0)}</strong></span>
-            <span class="pill">Streak: <strong style="margin-left:6px">${esc(prof.streak??0)}</strong></span>
-            <span class="pill">Lang: <strong style="margin-left:6px">${esc(prof.learning_language||'-')}</strong></span>
-            <span class="pill">Plus: <strong style="margin-left:6px">${prof.has_plus?'yes':'no'}</strong></span>
+function renderStatus(j) {
+  const st = j.status || {};
+  const cp = j.checkpoint || st.checkpoint || {};
+  const stats = j.stats || st.stats || {};
+  const cluster = j.cluster || {};
+  const active = !!(st.running || st.backfilling);
+  const mode = (st.mode || 'primary').toLowerCase();
+  $('runDot').className = 'dot ' + (st.backfilling ? 'warn' : (st.running ? (st.paused ? 'warn' : 'on') : ''));
+  $('runText').textContent = st.backfilling ? 'Backfilling…' : (st.running ? (st.paused ? 'Paused' : 'Crawling') : 'Idle');
+  $('rolePill').textContent = mode.toUpperCase();
+  $('modeBadge').textContent = mode;
+
+  $('stRun').textContent = fmt(st.crawled_this_run || 0);
+  $('stDepth').textContent = fmt(st.current_depth || 0);
+  $('stDepthQLabel').textContent = 'Depth ' + (st.current_depth || 0) + ' queue';
+  $('stDepthQ').textContent = fmt(st.queue_depth_size || 0);
+  $('stQueue').textContent = fmt(st.queue_size || 0);
+  $('stUsers').textContent = fmt(stats.users || 0);
+  $('stEdges').textContent = fmt(stats.edges || 0);
+  $('stSpeed').textContent = fmt(Math.round(cluster.total_rate_per_min || 0)) + ' /min';
+  $('stInFlight').textContent = fmt(st.in_flight || 0);
+  $('stCrawledDb').textContent = fmt(stats.crawled || 0);
+  const workers = Array.isArray(cluster.workers) ? cluster.workers : [];
+  const workerRate = workers.reduce((a, w) => a + (Number(w.rate_per_min) || 0), 0);
+  $('stClusterRate').textContent = workers.length ? (fmt(Math.round(workerRate)) + ' /min') : 'no workers';
+  $('lastUser').textContent = st.last_user || '—';
+  $('startedAt').textContent = st.started_at ? new Date(st.started_at).toLocaleTimeString() : '—';
+  $('checkpointText').textContent = cp.exists ? `${fmt(cp.visited_count)} visited · ${fmt(cp.queue_count)} queued` : 'none';
+  $('elapsedText').textContent = active ? ('Elapsed ' + fmtElapsed(st.started_at)) : '';
+
+  const bar = $('progressBar');
+  const ptext = $('progressText');
+  if (st.backfilling) {
+    bar.style.width = '35%'; ptext.textContent = `Backfilling profile metadata (${fmt(st.crawled_this_run || 0)} updated)…`;
+  } else if (st.infinite && st.running) {
+    bar.style.width = '35%'; ptext.textContent = `Infinite crawl running — ${fmt(st.crawled_this_run || 0)} profiles this run, queue ${fmt(st.queue_size || 0)}.`;
+  } else if (st.running && currentSettings && currentSettings.max_profiles) {
+    const pct = Math.min(100, ((st.crawled_this_run || 0) / currentSettings.max_profiles) * 100);
+    bar.style.width = pct.toFixed(1) + '%';
+    ptext.textContent = `${fmt(st.crawled_this_run || 0)} / ${fmt(currentSettings.max_profiles)} max profiles (${pct.toFixed(0)}%) · depth ${st.current_depth || 0}`;
+  } else if (st.running) {
+    bar.style.width = '20%'; ptext.textContent = `Running — depth ${st.current_depth || 0}, queue ${fmt(st.queue_size || 0)}.`;
+  } else if (cp.exists) {
+    bar.style.width = '100%'; ptext.textContent = `Stopped — checkpoint saved at ${cp.updated_at || 'unknown time'}; resume to continue.`;
+  } else {
+    bar.style.width = '0%'; ptext.textContent = 'Idle — ready to start.';
+  }
+
+  $('btnStart').disabled = active;
+  $('btnStop').disabled = !active;
+  $('btnResume').disabled = active || !cp.exists;
+  $('btnBackfill').disabled = active;
+  $('btnBackfill').textContent = st.backfilling ? '⚡ Backfilling…' : '⚡ Backfill profiles/streaks';
+  updateCrawlerHints();
+  renderClusterTelemetry(cluster);
+}
+
+function renderClusterTelemetry(c) {
+  const box = $('clusterTelemetry');
+  if (!box) return;
+  const cards = [
+    ['Node', c.node_name || '—'],
+    ['Mode', (c.mode || '—').toUpperCase()],
+    ['Leased / in flight', fmt(c.leased_in_flight || 0)],
+    ['Primary crawled', fmt(c.primary_crawled || 0)],
+    ['Primary rate', fmt(Math.round(c.primary_rate_per_min || 0)) + ' /min'],
+    ['Total rate', fmt(Math.round(c.total_rate_per_min || 0)) + ' /min'],
+    ['Worker standby', c.worker_standby ? 'YES' : 'no'],
+    ['Worker paused', c.worker_paused ? 'YES' : 'no'],
+  ];
+  box.innerHTML = cards.map(([k, v]) => `<div class="stat"><div class="k">${esc(k)}</div><div class="v" style="font-size:17px">${esc(v)}</div></div>`).join('');
+  const rows = Array.isArray(c.workers) ? c.workers : [];
+  $('clusterWorkersBody').innerHTML = rows.length ? rows.map(w => `
+    <tr>
+      <td><strong>${esc(w.node_name)}</strong></td>
+      <td class="mono">${esc(w.ip || '')}${w.port ? ':' + esc(w.port) : ''}</td>
+      <td>${fmt(w.crawled || 0)}</td>
+      <td>${fmt(Math.round(w.rate_per_min || 0))}</td>
+      <td>${fmt(w.in_flight || 0)}</td>
+      <td><span class="badge ${w.online ? 'on' : 'off'}">${w.online ? 'online' : 'offline'} · ${fmt(w.last_seen_sec_ago || 0)}s ago</span></td>
+    </tr>`).join('') : '<tr><td colspan="6" class="muted">No workers connected yet.</td></tr>';
+}
+
+function renderLogs() {
+  const term = $('terminal');
+  if (!term) return;
+  const filter = $('logFilter')?.value || 'all';
+  const newest = $('logNewest')?.checked || false;
+  let lines = logLines;
+  if (filter !== 'all') lines = lines.filter(l => (l.level || 'info').toLowerCase() === filter);
+  if (newest) lines = lines.slice().reverse();
+  term.innerHTML = lines.map(l => {
+    const lv = ['error', 'warn', 'info', 'debug'].includes((l.level || '').toLowerCase()) ? l.level.toLowerCase() : 'info';
+    const ts = l.ts ? l.ts.replace('T', ' ').replace('Z', '') : '';
+    return `<div class="log-line ${lv}"><span class="ts">${esc(ts)}</span><span class="msg">${esc(l.msg || '')}</span></div>`;
+  }).join('');
+  if (($('logFollow')?.checked) && !newest) term.scrollTop = term.scrollHeight;
+}
+
+async function gephiAction(action) {
+  const out = $('gephiResult');
+  out.textContent = '⏳ Running Gephi ' + action + '…';
+  try {
+    await saveSettings(true);
+    const j = await api('/api/gephi/' + action, { method: 'POST' });
+    out.textContent = '✅ ' + (j.message || 'Done');
+    toast(j.message || ('Gephi ' + action + ' complete'), 'ok');
+    pollStatus();
+  } catch (e) {
+    out.textContent = '❌ ' + e.message;
+    toast('Gephi ' + action + ' failed: ' + e.message, 'err');
+  }
+}
+
+function renderDiscordResult(j, el) {
+  if (!el) return;
+  let html = '';
+  if (j.title) html += `<div style="font-weight:800;color:#eef4ff;margin-bottom:4px">${esc(j.title)}</div>`;
+  if (j.description) html += `<div style="color:#cbd5e1;margin-bottom:8px">${esc(j.description).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>').replace(/\n/g, '<br>')}</div>`;
+  if (Array.isArray(j.fields) && j.fields.length) {
+    html += j.fields.map(f => `<div style="margin:5px 0"><span class="muted">${esc(f.name)}:</span> ${esc(String(f.value ?? '').replace(/\*\*/g, ''))}</div>`).join('');
+  }
+  if (j.discord_sent === false && j.discord_msg) html += `<div class="warn" style="margin-top:6px">Discord delivery: ${esc(j.discord_msg)}</div>`;
+  if (!html) html = esc(j.message || JSON.stringify(j, null, 2));
+  el.innerHTML = html;
+}
+
+async function discordAction(kind) {
+  const out = $('discordResult');
+  const endpoints = { test: '/api/discord/test', status: '/api/discord/status', sync: '/api/discord/sync-commands' };
+  out.textContent = '⏳ Running Discord ' + kind + '…';
+  try {
+    await saveSettings(true);
+    const j = await api(endpoints[kind], { method: 'POST' });
+    out.textContent = '✅ ' + (j.message || 'Done');
+    toast(j.message || ('Discord ' + kind + ' complete'), 'ok');
+    pollStatus();
+  } catch (e) {
+    out.textContent = '❌ ' + e.message;
+    toast('Discord ' + kind + ' failed: ' + e.message, 'err');
+  }
+}
+
+function quickCmd(cmd) {
+  $('discordCmdInput').value = '/duo ' + cmd;
+  runDiscordCommand();
+}
+
+async function runDiscordCommand() {
+  const input = $('discordCmdInput');
+  const cmd = input.value.trim();
+  if (!cmd) { toast('Enter a command first', 'warn'); return; }
+  const out = $('discordCommandResult');
+  out.textContent = '⏳ Running command…';
+  try {
+    const j = await api('/api/discord/command', { method: 'POST', body: JSON.stringify({ command: cmd, author: 'Web UI' }) });
+    renderDiscordResult(j, out);
+    toast('Command handled', 'ok');
+    await loadSettings(false);
+    pollStatus();
+  } catch (e) {
+    out.textContent = '❌ ' + e.message;
+    toast(e.message, 'err');
+  }
+}
+
+function quickPrimaryUrl(v) {
+  $('cluster_primary_url').value = v.trim();
+  scheduleSave();
+}
+
+async function testCluster() {
+  const out = $('clusterResult');
+  out.textContent = '⏳ Testing primary connection…';
+  try {
+    await saveSettings(true);
+    const j = await api('/api/cluster/test', { method: 'POST' });
+    out.textContent = '✅ ' + (j.message || 'Connection OK');
+    toast('Cluster test succeeded', 'ok');
+  } catch (e) {
+    out.textContent = '❌ ' + e.message;
+    toast('Cluster test failed: ' + e.message, 'err');
+  }
+}
+
+async function clusterAction(kind) {
+  const out = $('clusterResult');
+  out.textContent = '⏳ Running cluster ' + kind + '…';
+  try {
+    await saveSettings(true);
+    const secret = $('cluster_secret').value;
+    const j = await api('/api/cluster/' + kind, { method: 'POST', body: JSON.stringify({ secret }) });
+    out.textContent = '✅ ' + (j.message || 'Done');
+    toast(j.message || ('Cluster ' + kind + ' complete'), 'ok');
+    pollStatus();
+  } catch (e) {
+    out.textContent = '❌ ' + e.message;
+    toast('Cluster ' + kind + ' failed: ' + e.message, 'err');
+  }
+}
+
+function renderProfileHistory() {
+  $('profileHistory').innerHTML = profileHistory.map((u, i) =>
+    `<button class="history-chip" style="${i === historyIndex ? 'border-color:rgba(28,176,246,.6);color:#eef4ff' : ''}" data-user="${encodeURIComponent(u)}" onclick="lookupProfile(decodeURIComponent(this.dataset.user))">@${esc(u)}</button>`
+  ).join('');
+  $('btnBack').disabled = historyIndex <= 0;
+  $('btnFwd').disabled = historyIndex >= profileHistory.length - 1;
+}
+function historyStep(delta) {
+  const ni = historyIndex + delta;
+  if (ni < 0 || ni >= profileHistory.length) return;
+  historyIndex = ni;
+  lookupProfile(profileHistory[ni]);
+}
+function useProfileForCrawl() {
+  const u = $('profileSearch').value.trim().replace(/^@/, '');
+  if (!u) { toast('Look up a profile first', 'warn'); return; }
+  $('start_username').value = u;
+  saveSettings(true).then(() => { toast('Crawl target set to ' + u, 'ok'); switchTab('crawler'); }).catch(() => {});
+}
+
+async function lookupProfile(raw) {
+  const u = String(raw || '').trim().replace(/^@/, '');
+  if (!u) { toast('Enter a username', 'warn'); return; }
+  $('profileSearch').value = u;
+  $('profileStatus').textContent = '⏳ Loading @' + u + '…';
+  $('profileStatus').style.color = 'var(--blue)';
+  try {
+    const j = await api('/api/profile?username=' + encodeURIComponent(u));
+    const resp = j.profile;
+    if (!resp || !resp.found || !resp.profile) throw new Error(resp?.error || j.error || 'User not found');
+    profileData = j;
+    profileSubtab = 'overview';
+    friendTab = 'following';
+    const canonical = resp.profile.username || u;
+    if (historyIndex < profileHistory.length - 1) profileHistory = profileHistory.slice(0, historyIndex + 1);
+    if ((profileHistory[historyIndex] || '').toLowerCase() !== canonical.toLowerCase()) {
+      profileHistory.push(canonical);
+      historyIndex = profileHistory.length - 1;
+    }
+    $('profileSearch').value = canonical;
+    $('profileStatus').textContent = resp.error
+      ? ('⚠️ ' + resp.error + ' — ' + resp.followers.length + ' followers · ' + resp.following.length + ' following')
+      : ('✅ Loaded @' + canonical + ' — ' + resp.followers.length + ' followers · ' + resp.following.length + ' following');
+    $('profileStatus').style.color = resp.error ? 'var(--amber)' : 'var(--green2)';
+    $('profilePlaceholder').classList.add('hidden');
+    renderProfileHistory();
+    renderProfile();
+    pollStatus();
+  } catch (e) {
+    $('profileStatus').textContent = '❌ ' + e.message;
+    $('profileStatus').style.color = '#fca5a5';
+    $('profileOutput').innerHTML = '';
+    $('profilePlaceholder').classList.remove('hidden');
+    toast(e.message, 'err');
+  }
+}
+function renderProfile() {
+  if (!profileData || !profileData.profile || !profileData.profile.profile) return;
+  const resp = profileData.profile;
+  const p = resp.profile;
+  const name = p.display_name || p.username || 'Unknown';
+  const courses = Array.isArray(p.courses) ? p.courses : [];
+  const avatar = p.picture
+    ? `<div class="avatar"><img src="${esc(p.picture)}" alt="avatar" onerror="this.parentElement.textContent='🦉'"></div>`
+    : '<div class="avatar">🦉</div>';
+  const left = `
+    <div class="card">
+      <div class="row" style="align-items:flex-start;gap:14px">
+        ${avatar}
+        <div class="grow">
+          <div style="font-size:20px;font-weight:800">${esc(name)}</div>
+          <div class="mono xs muted">@${esc(p.username || '')} · ID ${esc(p.user_id || '—')}</div>
+          ${p.bio ? `<div class="sm" style="margin-top:6px;color:#cbd5e1">${esc(p.bio)}</div>` : ''}
+          <div class="row" style="margin-top:10px">
+            <span class="badge amber">🔥 Streak ${fmt(p.streak || 0)}</span>
+            <span class="badge on">⚡ ${fmt(p.total_xp || 0)} XP</span>
+            <span class="badge blue">🌍 ${esc(p.learning_language || '—')}</span>
+            <span class="badge ${p.has_plus ? 'amber' : ''}">${p.has_plus ? '👑 Super/Plus' : 'Free tier'}</span>
+            <span class="badge">📚 ${courses.length} courses</span>
           </div>
-          ${p.error? `<div class="muted" style="margin-top:8px">${esc(p.error)}</div>`:''}
         </div>
       </div>
-      <div class="divider"></div>
-      <div class="grid2">
-        <div>
-          <h2>Followers (${(p.followers||[]).length})</h2>
-          <div style="max-height:260px;overflow:auto"><table><thead><tr><th>Username</th><th>Name</th><th>XP</th></tr></thead><tbody>${frows}</tbody></table></div>
-        </div>
-        <div>
-          <h2>Following (${(p.following||[]).length})</h2>
-          <div style="max-height:260px;overflow:auto"><table><thead><tr><th>Username</th><th>Name</th><th>XP</th></tr></thead><tbody>${grows}</tbody></table></div>
+      ${resp.error ? `<div class="caveat" style="margin-top:12px">⚠️ ${esc(resp.error)}</div>` : ''}
+      <div class="row" style="margin-top:14px">
+        <div class="subtabs">
+          <button class="${profileSubtab === 'overview' ? 'active' : ''}" onclick="switchProfileSubtab('overview')">Overview</button>
+          <button class="${profileSubtab === 'courses' ? 'active' : ''}" onclick="switchProfileSubtab('courses')">Courses (${courses.length})</button>
+          <button class="${profileSubtab === 'raw' ? 'active' : ''}" onclick="switchProfileSubtab('raw')">Raw JSON</button>
         </div>
       </div>
-      <div class="divider"></div>
-      <h2>Courses</h2>
-      <div style="max-height:260px;overflow:auto"><table><thead><tr><th>Title</th><th>Learning</th><th>From</th><th>XP</th></tr></thead><tbody>${courses}</tbody></table></div>
-    `;
-  }catch(e){ out.innerHTML = `<span style="color:#ff9aa7">${esc(e.message)}</span>`; }
+      <div id="profileSubContent" style="margin-top:12px"></div>
+    </div>`;
+
+  const list = friendTab === 'followers' ? (resp.followers || []) : (resp.following || []);
+  const friendRows = list.length ? list.map(f => `
+    <tr>
+      <td><span class="link-user" data-user="${encodeURIComponent(f.username || '')}" onclick="lookupProfile(decodeURIComponent(this.dataset.user))">@${esc(f.username || '')}</span></td>
+      <td>${esc(f.display_name || '—')}</td>
+      <td>${fmt(f.total_xp || 0)}</td>
+      <td class="mono tiny dim">${esc(f.user_id || '')}</td>
+    </tr>`).join('') : `<tr><td colspan="4" class="muted">No ${friendTab} returned.</td></tr>`;
+  const right = `
+    <div class="card">
+      <h2 class="blue">👥 Social Graph</h2>
+      <div class="row between" style="margin-bottom:10px">
+        <div class="subtabs">
+          <button class="${friendTab === 'following' ? 'active' : ''}" onclick="switchFriendTab('following')">Following (${(resp.following || []).length})</button>
+          <button class="${friendTab === 'followers' ? 'active' : ''}" onclick="switchFriendTab('followers')">Followers (${(resp.followers || []).length})</button>
+        </div>
+        <span class="tiny muted">Click any username to inspect</span>
+      </div>
+      <div class="table-wrap" style="max-height:460px">
+        <table>
+          <thead><tr><th>Username</th><th>Display name</th><th>Total XP</th><th>User ID</th></tr></thead>
+          <tbody>${friendRows}</tbody>
+        </table>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <span class="badge blue">Profile fields: ${Object.keys(p.raw || {}).length}</span>
+        <span class="badge">Cached/raw source</span>
+      </div>
+    </div>`;
+  $('profileOutput').innerHTML = left + right;
+  renderProfileContent();
 }
-function quickLookup(u){ document.getElementById('lookupUser').value=u; showTab('profile'); lookupProfile(); }
 
-function renderCluster(workers){
-  const el = document.getElementById('clusterOut');
-  if(!workers || !workers.length){ el.innerHTML = '<span class="muted">No workers seen yet.</span>'; return; }
-  const rows = workers.map(w=>`<tr><td>${esc(w.node_name)}</td><td class="mono">${esc(w.ip||'')}</td><td>${esc(w.crawled)}</td><td>${esc(w.in_flight)}</td><td>${esc((w.rate_per_min||0).toFixed? w.rate_per_min.toFixed(1): w.rate_per_min)}</td><td>${w.online?'<span style="color:#7cf2a6">online</span>':'<span class="muted">offline</span>'}</td></tr>`).join('');
-  el.innerHTML = `<table><thead><tr><th>Node</th><th>IP</th><th>Crawled</th><th>In flight</th><th>Rate/min</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table>`;
+function switchProfileSubtab(name) {
+  profileSubtab = name;
+  renderProfile();
+}
+function switchFriendTab(name) {
+  friendTab = name;
+  renderProfile();
 }
 
-async function testDiscord(){
-  try{
-    const url = val('discord_webhook_url').trim();
-    await api('/api/discord/webhook-test', {method:'POST', body: JSON.stringify({url, message:'Duo Crawler (Rust) webhook test ✅'})});
-    alert('Discord webhook sent (if URL was valid).');
-  }catch(e){ alert(e.message); }
+function renderProfileContent() {
+  const el = $('profileSubContent');
+  if (!el || !profileData) return;
+  const resp = profileData.profile;
+  const p = resp.profile;
+  const courses = Array.isArray(p.courses) ? p.courses : [];
+  if (profileSubtab === 'overview') {
+    const raw = p.raw || {};
+    const extra = [];
+    ['profileCountry', 'motivation', 'createdAt', 'learningLanguage', 'fromLanguage', 'isAgeRestricted', 'isPrivate', 'isVerified', 'hasRecentActivity15'].forEach(k => {
+      if (raw[k] !== undefined && raw[k] !== null && raw[k] !== '') extra.push([k, typeof raw[k] === 'object' ? JSON.stringify(raw[k]) : String(raw[k])]);
+    });
+    const rows = [
+      ['username', p.username],
+      ['display_name', p.display_name || '—'],
+      ['user_id', p.user_id || '—'],
+      ['bio', p.bio || '—'],
+      ['total_xp', fmt(p.total_xp || 0)],
+      ['streak', fmt(p.streak || 0)],
+      ['learning_language', p.learning_language || '—'],
+      ['has_plus', p.has_plus ? 'yes' : 'no'],
+      ['courses', courses.length],
+      ['picture', p.picture || '—'],
+      ...extra
+    ];
+    el.innerHTML = `<div class="kv">${rows.map(([k, v]) => `<div class="k">${esc(k)}</div><div class="v">${esc(v)}</div>`).join('')}</div>`;
+    return;
+  }
+  if (profileSubtab === 'courses') {
+    if (!courses.length) {
+      el.innerHTML = '<div class="muted sm">No courses recorded for this profile.</div>';
+      return;
+    }
+    el.innerHTML = `<div class="table-wrap" style="max-height:360px"><table>
+      <thead><tr><th>Course / Title</th><th>Learning</th><th>From</th><th>XP</th><th>Crowns</th><th>Subject</th><th>ID</th></tr></thead>
+      <tbody>${courses.map(c => `<tr>
+        <td><strong>${esc(c.title || '—')}</strong></td>
+        <td>${esc(c.learning_language || '—')}</td>
+        <td>${esc(c.from_language || '—')}</td>
+        <td>${fmt(c.xp || 0)}</td>
+        <td>${fmt(c.crowns || 0)}</td>
+        <td>${esc(c.subject || '—')}</td>
+        <td class="mono tiny dim">${esc(c.id || '—')}</td>
+      </tr>`).join('')}</tbody></table></div>
+      <p class="tiny muted" style="margin:8px 0 0">Includes V2 courses such as Chess, Math and Music when present in the profile response.</p>`;
+    return;
+  }
+  el.innerHTML = `<div class="code" style="max-height:460px">${esc(JSON.stringify(p.raw || {}, null, 2))}</div>`;
 }
 
-async function refreshAll(){ await Promise.all([refreshStatus(), refreshLogs(), loadSettings()]); }
+function init() {
+  document.querySelectorAll('#nav .nav-btn').forEach(b => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+  $('logFollow').addEventListener('change', renderLogs);
+  $('logNewest').addEventListener('change', renderLogs);
+  $('logFilter').addEventListener('change', renderLogs);
+  $('profileSearch').addEventListener('keydown', e => { if (e.key === 'Enter') lookupProfile(e.target.value); });
 
-refreshAll();
-setInterval(refreshStatus, 1500);
-setInterval(refreshLogs, 1200);
+  const gp = document.createElement('div');
+  gp.id = 'gephiDisabled';
+  gp.className = 'caveat hidden';
+  gp.textContent = 'Gephi plugin is disabled. Enable it in Settings → Modular Plugins to use streaming and snapshot sync.';
+  $('page-gephi').prepend(gp);
+
+  const autosaveIds = [
+    'start_username', 'workers', 'crawl_order', 'request_delay_ms', 'skip_scanned', 'use_simulation',
+    'use_depth_limit', 'max_depth', 'use_profiles_limit', 'max_profiles', 'infinite', 'db_filename', 'jwt_token',
+    'gephi_enabled', 'gephi_host', 'gephi_port', 'gephi_workspace',
+    'discord_enabled', 'discord_webhook_url', 'discord_bot_token', 'discord_channel_id', 'discord_commands_enabled',
+    'discord_command_prefix', 'discord_periodic_enabled', 'discord_periodic_secs', 'discord_periodic_profiles', 'discord_log_level',
+    'cluster_mode', 'cluster_primary_url', 'cluster_node_name', 'cluster_secret', 'cluster_batch_size', 'cluster_lease_ttl_secs'
+  ];
+  autosaveIds.forEach(id => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener('change', () => { updateCrawlerHints(); updateRuleSummary(); scheduleSave(); });
+  });
+  ['max_depth', 'max_profiles'].forEach(id => $(id).addEventListener('input', updateRuleSummary));
+  document.querySelectorAll('input[name="crawl_direction"]').forEach(r => {
+    r.addEventListener('change', () => { updateCrawlerHints(); scheduleSave(); });
+  });
+  $('cluster_mode').addEventListener('change', updateCrawlerHints);
+  $('use_simulation').addEventListener('change', updateCrawlerHints);
+  $('cluster_primary_url').addEventListener('change', () => { $('quick_primary_url').value = $('cluster_primary_url').value; });
+  $('modalRoot').addEventListener('click', e => { if (e.target === $('modalRoot')) closeModal(false); });
+
+  updateGephiUrl();
+  updateCrawlerHints();
+  loadSettings(false).then(() => pollStatus());
+  setInterval(pollStatus, 1000);
+}
+
+init();
 </script>
 </body>
 </html>

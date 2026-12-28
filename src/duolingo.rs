@@ -9,10 +9,15 @@ use crate::model::{Course, Friend, Profile};
 #[derive(Clone)]
 pub struct DuolingoClient {
     http: reqwest::Client,
+    simulation: bool,
 }
 
 impl DuolingoClient {
     pub fn new(jwt_token: &str) -> Result<Self> {
+        Self::new_config(jwt_token, false)
+    }
+
+    pub fn new_config(jwt_token: &str, simulation: bool) -> Result<Self> {
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36 duo-crawler-rust/0.1"));
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
@@ -37,7 +42,11 @@ impl DuolingoClient {
             .brotli(true)
             .deflate(true)
             .build()?;
-        Ok(Self { http })
+        Ok(Self { http, simulation })
+    }
+
+    pub fn is_simulation(&self) -> bool {
+        self.simulation
     }
 
     pub fn has_token(&self) -> bool {
@@ -49,6 +58,11 @@ impl DuolingoClient {
     /// Keeping this separate lets the crawler run the extra-course and
     /// follower/following requests concurrently after the profile resolves.
     pub async fn fetch_profile_base(&self, username: &str, user_id_hint: Option<&str>) -> Result<Option<Profile>> {
+        if self.simulation {
+            let mut p = simulate_profile(username, user_id_hint);
+            let _ = &mut p;
+            return Ok(Some(p));
+        }
         // Do not pass a restrictive `fields=` list: Duolingo returns empty results for some field combos.
         let url = format!(
             "https://www.duolingo.com/2017-06-30/users?username={}",
@@ -92,6 +106,10 @@ impl DuolingoClient {
     }
 
     async fn fetch_v2_courses(&self, user_id: &str) -> Result<Vec<Course>> {
+        if self.simulation {
+            let _ = user_id;
+            return Ok(vec![]);
+        }
         // 2023-05-23 endpoint exposes newer course types; best-effort
         let url = format!("https://www.duolingo.com/2023-05-23/users/{}?fields=courses,streak,streakData,totalXp", user_id);
         let resp = self.http.get(&url).send().await?;
@@ -115,6 +133,9 @@ impl DuolingoClient {
     }
 
     async fn fetch_social(&self, user_id: &str, followers: bool) -> Result<Vec<Friend>> {
+        if self.simulation {
+            return Ok(simulate_friends(user_id, followers));
+        }
         // kind is "followers" or "following"
         // Try the modern friends endpoints first (matches Duolingo web), then legacy fallback.
         let kind = if followers { "followers" } else { "following" };
@@ -260,30 +281,161 @@ fn extract_streak(user: &Value) -> i64 {
 
 fn parse_course(v: Value) -> Option<Course> {
     let obj = v.as_object()?;
-    let learning_language = obj.get("learningLanguage").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let id = obj.get("id").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let subject = obj.get("subject").and_then(|v| v.as_str()).map(|s| s.to_lowercase());
+    let mut learning_language = obj.get("learningLanguage").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let from_language = obj.get("fromLanguage").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let xp = obj.get("xp").and_then(|v| v.as_i64()).unwrap_or(0);
+    let crowns = obj.get("crowns").and_then(|v| v.as_i64()).unwrap_or(0);
     let title = obj.get("title").and_then(|v| v.as_str()).map(|s| s.to_string())
         .or_else(|| {
-            // derive from subject/id for math/music/chess etc
-            obj.get("subject").and_then(|v| v.as_str()).map(|s| {
-                let mut c = s.chars();
-                match c.next() { None => s.to_string(), Some(f) => f.to_uppercase().collect::<String>() + c.as_str() }
-            })
+            if let Some(subj) = &subject {
+                if ["chess", "math", "music"].contains(&subj.as_str()) {
+                    let mut c = subj.chars();
+                    return Some(match c.next() { None => subj.clone(), Some(f) => f.to_uppercase().collect::<String>() + c.as_str() });
+                }
+            }
+            let id_l = id.as_deref().unwrap_or("").to_uppercase();
+            if id_l.contains("CHESS") { return Some("Chess".into()); }
+            if id_l.contains("MATH") { return Some("Math".into()); }
+            if id_l.contains("MUSIC") { return Some("Music".into()); }
+            id.clone()
         })
-        .or_else(|| obj.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
         .unwrap_or_else(|| "Unknown".into());
-    Some(Course { title, learning_language, from_language, xp })
+    if learning_language.is_empty() {
+        if let Some(subj) = &subject {
+            if subj != "language" { learning_language = subj.clone(); }
+        }
+    }
+    Some(Course { title, learning_language, from_language, xp, crowns, id, subject })
 }
 
 fn merge_courses(profile: &mut Profile, extra: Vec<Course>) {
     for c in extra {
-        let exists = profile.courses.iter().any(|e| e.title.eq_ignore_ascii_case(&c.title) && e.learning_language == c.learning_language);
-        if !exists {
+        let existing = profile.courses.iter_mut().find(|e| {
+            match (&e.id, &c.id) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => e.title.eq_ignore_ascii_case(&c.title) && e.learning_language == c.learning_language,
+            }
+        });
+        if let Some(e) = existing {
+            if c.xp > 0 { e.xp = c.xp; }
+            if c.crowns > 0 { e.crowns = c.crowns; }
+            if c.title != "Unknown" && (e.title == "Unknown" || e.title.is_empty()) { e.title = c.title; }
+            if e.learning_language.is_empty() { e.learning_language = c.learning_language; }
+            if e.from_language.is_empty() { e.from_language = c.from_language; }
+            if e.subject.is_none() { e.subject = c.subject; }
+        } else {
             profile.courses.push(c);
         }
     }
     profile.courses.sort_by(|a,b| b.xp.cmp(&a.xp).then(a.title.cmp(&b.title)));
+}
+
+fn fnv1a(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn simulate_profile(username: &str, user_id_hint: Option<&str>) -> Profile {
+    let h = fnv1a(&username.to_lowercase());
+    let uid = user_id_hint
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("{}", 100_000_000 + (h % 900_000_000)));
+    let streak = ((h >> 7) % 651) as i64;
+    let total_xp = 450 + ((h >> 17) % 47_000) as i64;
+    let all = [
+        ("Spanish", "language", "es", "en", "DUOLINGO_ES_EN"),
+        ("French", "language", "fr", "en", "DUOLINGO_FR_EN"),
+        ("Japanese", "language", "ja", "en", "DUOLINGO_JA_EN"),
+        ("Chess", "chess", "chess", "en", "DUOLINGO_CHESS_EN"),
+        ("Math", "math", "math", "en", "DUOLINGO_MATH_EN"),
+        ("Music", "music", "music", "en", "DUOLINGO_MUSIC_EN"),
+    ];
+    let mut courses = Vec::new();
+    let count = 2 + ((h >> 3) % 3) as usize;
+    for i in 0..count {
+        let idx = ((h >> (i * 5 + 11)) as usize + i * 2) % all.len();
+        let (title, subject, learn, from, id) = all[idx];
+        if courses.iter().any(|c: &Course| c.title == title) { continue; }
+        courses.push(Course {
+            title: title.to_string(),
+            learning_language: learn.to_string(),
+            from_language: from.to_string(),
+            xp: 100 + (((h >> (i * 4 + 20)) % 4500) as i64),
+            crowns: 5 + (((h >> (i * 3 + 30)) % 100) as i64),
+            id: Some(id.to_string()),
+            subject: Some(subject.to_string()),
+        });
+    }
+    courses.sort_by(|a,b| b.xp.cmp(&a.xp));
+    let primary = courses.first().cloned();
+    let country = ["US", "CA", "GB", "DE", "JP", "ES"][((h >> 9) % 6) as usize];
+    let motivation = ["travel", "school", "career", "culture"][((h >> 21) % 4) as usize];
+    let raw = serde_json::json!({
+        "id": uid,
+        "username": username,
+        "name": username.replace(['_', '.'], " "),
+        "bio": format!("Learning {} on Duolingo!", primary.as_ref().map(|c| c.title.as_str()).unwrap_or("languages")),
+        "streak": streak,
+        "totalXp": total_xp,
+        "fromLanguage": primary.as_ref().map(|c| c.from_language.clone()).unwrap_or_else(|| "en".into()),
+        "learningLanguage": primary.as_ref().map(|c| c.learning_language.clone()).unwrap_or_else(|| "es".into()),
+        "currentCourseId": primary.as_ref().and_then(|c| c.id.clone()),
+        "courses": courses.iter().map(|c| serde_json::json!({
+            "id": c.id, "title": c.title, "subject": c.subject,
+            "learningLanguage": c.learning_language, "fromLanguage": c.from_language,
+            "xp": c.xp, "crowns": c.crowns
+        })).collect::<Vec<_>>(),
+        "hasPlus": (h % 3) == 0,
+        "creationDate": 1450000000i64 + ((h >> 12) % 250_000_000) as i64,
+        "profileCountry": country,
+        "motivation": motivation,
+    });
+    Profile {
+        username: username.to_string(),
+        user_id: Some(uid),
+        display_name: Some(username.replace(['_', '.'], " ")),
+        bio: Some(format!("Learning {} on Duolingo!", primary.as_ref().map(|c| c.title.as_str()).unwrap_or("languages"))),
+        total_xp,
+        streak,
+        learning_language: Some(primary.as_ref().map(|c| c.learning_language.clone()).unwrap_or_else(|| "es".into())),
+        has_plus: (h % 3) == 0,
+        picture: None,
+        courses,
+        raw,
+    }
+}
+
+fn simulate_friends(seed_key: &str, followers: bool) -> Vec<Friend> {
+    const POOL: &[&str] = &[
+        "DuoOwl", "Lily_Goth", "Zari_Sparkle", "Falstaff_Bear", "Junior_Champ",
+        "Eddy_Runner", "Vikram_Chef", "Lin_Chill", "Lucy_Secret", "Bea_Smart",
+        "Oscar_Art", "Polyglot_Sam", "Spanish_Queen", "Tokyo_Learner", "French_Toast",
+    ];
+    let h = fnv1a(&format!("{}|{}", seed_key.to_lowercase(), if followers { "f" } else { "g" }));
+    let count = 2 + (h % 4) as usize;
+    let mut out = Vec::new();
+    for i in 0..count {
+        let idx = ((h >> ((i as u32 + 1) * 6)) as usize + i) % POOL.len();
+        let name = POOL[idx];
+        if out.iter().any(|f: &Friend| f.username.eq_ignore_ascii_case(name)) { continue; }
+        let fh = fnv1a(name);
+        out.push(Friend {
+            username: name.to_string(),
+            user_id: Some(format!("{}", 100_000_000 + (fh % 900_000_000))),
+            display_name: Some(name.replace('_', " ")),
+            total_xp: Some(450 + ((fh >> 11) % 40_000) as i64),
+            has_subscription: Some((fh % 4) == 0),
+            picture: None,
+        });
+    }
+    out
 }
 
 fn normalize_picture(p: &str) -> String {

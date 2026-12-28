@@ -12,9 +12,21 @@ services:
       - DUO_DATA_DIR=/data
       - DUO_HOST=0.0.0.0
       - DUO_PORT=8000
-      # Set to 1 for headless mode (no need to open UI), still serves API/health
+      # Set to 1 for headless mode (API still served unless DUO_NO_API=1)
       - DUO_HEADLESS=0
-      # Set to 1 to auto-start crawl/worker on boot using saved settings
+      # Set to 1 to auto-start crawl (primary) or worker loop on boot
       - DUO_AUTOSTART=0
+      # Optional: set to 1 to disable the API server in headless mode
+      # - DUO_NO_API=0
       # Optional: provide JWT via env instead of UI
       # - DUO_JWT_TOKEN=...
+      # Optional: override starting target
+      # - DUO_START_USERNAME=DuoOwl
+      # Optional: offline deterministic simulation mode
+      # - DUO_USE_SIMULATION=0
+      # Optional: runtime plugin gates
+      # - DUO_PLUGIN_CLUSTER=1
+      # - DUO_PLUGIN_GEPHI=1
+      # - DUO_PLUGIN_DISCORD=1
+      # - DUO_PLUGIN_VIEWER=1
+      # - DUO_PLUGIN_EXPORTS=1

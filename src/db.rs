@@ -22,6 +22,20 @@ pub struct CachedUser {
     pub following: Vec<String>,
 }
 
+fn profile_raw_json(profile: &Profile) -> String {
+    let mut raw = profile.raw.clone();
+    if !profile.courses.is_empty() {
+        if let Some(obj) = raw.as_object_mut() {
+            obj.insert("courses".into(), serde_json::json!(profile.courses.iter().map(|c| serde_json::json!({
+                "id": c.id, "title": c.title, "subject": c.subject,
+                "learningLanguage": c.learning_language, "fromLanguage": c.from_language,
+                "xp": c.xp, "crowns": c.crowns,
+            })).collect::<Vec<_>>()));
+        }
+    }
+    serde_json::to_string(&raw).unwrap_or_else(|_| "{}".into())
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -317,7 +331,7 @@ impl Db {
             )?;
 
             for (profile, followers, following, discovered_depth, complete) in results {
-                let raw_json = serde_json::to_string(&profile.raw).unwrap_or_else(|_| "{}".into());
+                let raw_json = profile_raw_json(profile);
                 upsert_profile.execute(params![
                     profile.username,
                     profile.user_id,
@@ -370,6 +384,50 @@ impl Db {
         self.save_crawl_batch_refs(&refs)
     }
 
+    /// Update/insert profile metadata for an outer-edge frontier user without
+    /// marking it as fully crawled (backfill must not suppress later expansion).
+    pub fn update_user_profile_only(&self, profile: &Profile) -> Result<()> {
+        let conn = self.conn.lock();
+        let raw_json = profile_raw_json(profile);
+        let found: Option<Option<i64>> = conn
+            .query_row(
+                "SELECT discovered_depth FROM users WHERE lower(username)=lower(?1)",
+                params![profile.username],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let depth = found.flatten();
+        conn.execute(
+            r#"INSERT INTO users (username, user_id, display_name, bio, total_xp, streak, learning_language, has_plus, picture, raw_json, crawled, discovered_depth, updated_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, datetime('now'))
+               ON CONFLICT(username) DO UPDATE SET
+                 user_id=COALESCE(excluded.user_id, users.user_id),
+                 display_name=COALESCE(excluded.display_name, users.display_name),
+                 bio=COALESCE(excluded.bio, users.bio),
+                 total_xp=excluded.total_xp,
+                 streak=excluded.streak,
+                 learning_language=COALESCE(excluded.learning_language, users.learning_language),
+                 has_plus=excluded.has_plus,
+                 picture=COALESCE(excluded.picture, users.picture),
+                 raw_json=excluded.raw_json,
+                 updated_at=datetime('now')"#,
+            params![
+                profile.username,
+                profile.user_id,
+                profile.display_name,
+                profile.bio,
+                profile.total_xp,
+                profile.streak,
+                profile.learning_language,
+                profile.has_plus as i64,
+                profile.picture,
+                raw_json,
+                depth,
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn get_user_profile(&self, username: &str) -> Result<Option<Profile>> {
         let conn = self.conn.lock();
         let row = conn.query_row(
@@ -403,6 +461,9 @@ impl Db {
                     learning_language: o.get("learningLanguage").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                     from_language: o.get("fromLanguage").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                     xp: o.get("xp").and_then(|x| x.as_i64()).unwrap_or(0),
+                    crowns: o.get("crowns").and_then(|x| x.as_i64()).unwrap_or(0),
+                    id: o.get("id").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                    subject: o.get("subject").and_then(|x| x.as_str()).map(|s| s.to_string()),
                 })
             }).collect();
         courses.sort_by(|a,b| b.xp.cmp(&a.xp));
@@ -503,6 +564,29 @@ impl Db {
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         let mut out = Vec::new();
         for r in rows { out.push(r?); }
+        Ok(out)
+    }
+
+    /// Frontier users that only have friend-card summary data (no full profile
+    /// raw payload with courses/creation date) and should be backfilled.
+    pub fn get_uninspected_users(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT username, raw_json FROM users ORDER BY username")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (username, raw_json) = row?;
+            let needs = match raw_json.as_deref() {
+                None | Some("") => true,
+                Some(s) => match serde_json::from_str::<Value>(s) {
+                    Ok(v) => v.get("courses").is_none() && v.get("creationDate").is_none(),
+                    Err(_) => true,
+                },
+            };
+            if needs {
+                out.push(username);
+            }
+        }
         Ok(out)
     }
 

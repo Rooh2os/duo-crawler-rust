@@ -36,6 +36,12 @@ pub struct Course {
     pub learning_language: String,
     pub from_language: String,
     pub xp: i64,
+    #[serde(default)]
+    pub crowns: i64,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub subject: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -45,7 +51,7 @@ pub struct DbStats {
     pub crawled: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CheckpointInfo {
     pub exists: bool,
     pub start_username: String,
@@ -66,6 +72,8 @@ pub struct CrawlStatus {
     pub in_flight: usize,
     pub last_user: String,
     pub started_at: Option<String>,
+    #[serde(default)]
+    pub backfilling: bool,
     pub stats: DbStats,
     pub checkpoint: CheckpointInfo,
     pub workers: Vec<WorkerStatus>,
@@ -75,11 +83,17 @@ pub struct CrawlStatus {
 pub struct WorkerStatus {
     pub node_name: String,
     pub ip: String,
+    #[serde(default)]
+    pub port: u16,
     pub last_seen_secs: u64,
     pub crawled: u64,
     pub rate_per_min: f64,
     pub in_flight: usize,
     pub online: bool,
+    #[serde(default)]
+    pub started_at: Option<u64>,
+    #[serde(default)]
+    pub last_seen_unix: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

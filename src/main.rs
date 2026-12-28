@@ -68,6 +68,7 @@ async fn main() -> Result<()> {
     config.ensure_dirs()?;
 
     let state = AppState::new(config.clone()).await?;
+    crate::discord::spawn_discord_tasks(state.clone());
 
     if args.autostart {
         let s = state.clone();
@@ -103,7 +104,7 @@ async fn main() -> Result<()> {
             tracing::info!("API server listening on http://{}", addr);
             let app = api::router(state.clone());
             let listener = tokio::net::TcpListener::bind(addr).await?;
-            axum::serve(listener, app)
+            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
                 .with_graceful_shutdown(shutdown_signal())
                 .await?;
         } else {
@@ -114,7 +115,7 @@ async fn main() -> Result<()> {
         tracing::info!("Web UI listening on http://{}", addr);
         let app = api::router(state.clone());
         let listener = tokio::net::TcpListener::bind(addr).await?;
-        axum::serve(listener, app)
+        axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
             .with_graceful_shutdown(shutdown_signal())
             .await?;
     }

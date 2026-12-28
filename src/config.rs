@@ -17,6 +17,7 @@ pub struct Settings {
     pub skip_scanned: bool,
     pub workers: usize,
     pub request_delay_ms: u64,
+    pub use_simulation: bool,
     pub jwt_token: String,
     pub db_filename: String,
 
@@ -25,6 +26,7 @@ pub struct Settings {
     pub plugin_discord: bool,
     pub plugin_exports: bool,
     pub plugin_cluster: bool,
+    pub plugin_viewer: bool,
 
     // gephi
     pub gephi_enabled: bool,
@@ -35,8 +37,14 @@ pub struct Settings {
     // discord
     pub discord_webhook_url: String,
     pub discord_enabled: bool,
+    pub discord_periodic_enabled: bool,
     pub discord_periodic_secs: u64,
     pub discord_periodic_profiles: u64,
+    pub discord_bot_token: String,
+    pub discord_channel_id: String,
+    pub discord_commands_enabled: bool,
+    pub discord_command_prefix: String,
+    pub discord_log_level: String,
 
     // cluster
     pub cluster_mode: String, // primary | worker
@@ -61,20 +69,28 @@ impl Default for Settings {
             skip_scanned: true,
             workers: 16,
             request_delay_ms: 50,
+            use_simulation: false,
             jwt_token: String::new(),
             db_filename: "duolingo_network.db".into(),
             plugin_gephi: true,
             plugin_discord: true,
             plugin_exports: true,
             plugin_cluster: true,
+            plugin_viewer: true,
             gephi_enabled: false,
             gephi_host: "127.0.0.1".into(),
             gephi_port: 8080,
             gephi_workspace: "workspace1".into(),
             discord_webhook_url: String::new(),
             discord_enabled: false,
+            discord_periodic_enabled: true,
             discord_periodic_secs: 120,
             discord_periodic_profiles: 50,
+            discord_bot_token: String::new(),
+            discord_channel_id: String::new(),
+            discord_commands_enabled: false,
+            discord_command_prefix: "/duo".into(),
+            discord_log_level: "milestones".into(),
             cluster_mode: "primary".into(),
             cluster_primary_url: "http://127.0.0.1:8000".into(),
             cluster_node_name: hostname,
@@ -98,6 +114,13 @@ impl Settings {
         }
         self.workers = self.workers.clamp(1, 128);
         self.cluster_batch_size = self.cluster_batch_size.clamp(1, 500);
+        if !["off", "errors", "milestones", "normal", "verbose"].contains(&self.discord_log_level.as_str()) {
+            self.discord_log_level = "milestones".into();
+        }
+        if self.discord_command_prefix.trim().is_empty() {
+            self.discord_command_prefix = "/duo".into();
+        }
+        self.discord_periodic_secs = self.discord_periodic_secs.max(15);
         if self.infinite {
             self.max_depth = None;
             self.max_profiles = None;
@@ -153,6 +176,8 @@ impl Config {
         env_bool("DUO_PLUGIN_DISCORD", &mut settings.plugin_discord);
         env_bool("DUO_PLUGIN_EXPORTS", &mut settings.plugin_exports);
         env_bool("DUO_PLUGIN_CLUSTER", &mut settings.plugin_cluster);
+        env_bool("DUO_PLUGIN_VIEWER", &mut settings.plugin_viewer);
+        env_bool("DUO_USE_SIMULATION", &mut settings.use_simulation);
         if let Ok(v) = std::env::var("DUO_JWT_TOKEN") { if !v.is_empty() { settings.jwt_token = v; } }
         settings.sanitize();
 
@@ -184,5 +209,48 @@ fn env_bool(name: &str, target: &mut bool) {
     if let Ok(v) = std::env::var(name) {
         let v = v.trim().to_lowercase();
         *target = !matches!(v.as_str(), "0" | "false" | "no" | "off");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_clamps_and_normalizes_settings() {
+        let mut s = Settings::default();
+        s.crawl_direction = "sideways".into();
+        s.crawl_order = "warp".into();
+        s.workers = 999;
+        s.cluster_batch_size = 0;
+        s.discord_log_level = "loud".into();
+        s.discord_command_prefix = "   ".into();
+        s.discord_periodic_secs = 1;
+        s.max_depth = Some(500);
+        s.max_profiles = Some(0);
+        s.db_filename = "../../etc/passwd".into();
+        s.infinite = true;
+        s.sanitize();
+        assert_eq!(s.crawl_direction, "both");
+        assert_eq!(s.crawl_order, "bfs");
+        assert_eq!(s.workers, 128);
+        assert_eq!(s.cluster_batch_size, 1);
+        assert_eq!(s.discord_log_level, "milestones");
+        assert_eq!(s.discord_command_prefix, "/duo");
+        assert_eq!(s.discord_periodic_secs, 15);
+        assert_eq!(s.db_filename, "passwd");
+        assert_eq!(s.max_depth, None);
+        assert_eq!(s.max_profiles, None);
+    }
+
+    #[test]
+    fn sanitize_enforces_limits_when_not_infinite() {
+        let mut s = Settings::default();
+        s.infinite = false;
+        s.max_depth = Some(500);
+        s.max_profiles = Some(0);
+        s.sanitize();
+        assert_eq!(s.max_depth, Some(100));
+        assert_eq!(s.max_profiles, Some(1));
     }
 }

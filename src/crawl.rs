@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Result};
 use rand::Rng;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
@@ -28,6 +28,7 @@ pub async fn run_crawl(state: AppState, resume: bool) -> Result<()> {
     let mut visited: HashSet<String> = HashSet::new();
     let mut queued: HashSet<String> = HashSet::new();
     let mut queue: VecDeque<QueueItem> = VecDeque::new();
+    let mut depth_counts: HashMap<u32, usize> = HashMap::new();
     let mut crawled_count: u64 = 0;
 
     if resume {
@@ -39,6 +40,7 @@ pub async fn run_crawl(state: AppState, resume: bool) -> Result<()> {
                     continue;
                 }
                 queue.push_back(QueueItem { username: u, depth: d, user_id_hint: None, retries: 0 });
+                *depth_counts.entry(d).or_insert(0) += 1;
             }
             crawled_count = cc;
             state.log("info", format!(
@@ -50,12 +52,14 @@ pub async fn run_crawl(state: AppState, resume: bool) -> Result<()> {
             let k = start.to_lowercase();
             queued.insert(k);
             queue.push_back(QueueItem { username: start.clone(), depth: 0, user_id_hint: None, retries: 0 });
+            *depth_counts.entry(0).or_insert(0) += 1;
         }
     } else {
         state.0.db.clear_checkpoint()?;
         let k = start.to_lowercase();
         queued.insert(k);
         queue.push_back(QueueItem { username: start.clone(), depth: 0, user_id_hint: None, retries: 0 });
+        *depth_counts.entry(0).or_insert(0) += 1;
         state.log("info", format!(
             "Starting crawl at @{} (depth={:?}, max_profiles={:?}, workers={})",
             start, settings.max_depth, settings.max_profiles, settings.workers
@@ -64,7 +68,8 @@ pub async fn run_crawl(state: AppState, resume: bool) -> Result<()> {
 
     state.0.runtime.crawled_this_run.store(crawled_count, Ordering::Relaxed);
 
-    let client = DuolingoClient::new(&settings.jwt_token).unwrap_or_else(|_| state.0.http.clone());
+    let client = DuolingoClient::new_config(&settings.jwt_token, settings.use_simulation)
+        .unwrap_or_else(|_| state.0.http.clone());
     let mut joinset: JoinSet<Result<CrawlOutcome>> = JoinSet::new();
     let mut last_checkpoint = Instant::now();
     let mut last_checkpoint_count = crawled_count;
@@ -81,7 +86,7 @@ pub async fn run_crawl(state: AppState, resume: bool) -> Result<()> {
 
         // fill workers
         while joinset.len() < settings.workers {
-            if let Some(item) = next_item(&mut queue, &mut queued, &settings.crawl_order) {
+            if let Some(item) = next_item(&mut queue, &mut queued, &settings.crawl_order, &mut depth_counts) {
                 let key = item.username.to_lowercase();
                 if visited.contains(&key) {
                     continue;
@@ -103,7 +108,12 @@ pub async fn run_crawl(state: AppState, resume: bool) -> Result<()> {
                 if settings.skip_scanned {
                     if let Ok(Some(cached)) = state.0.db.get_cached_user_for_skip(&item.username) {
                         visited.insert(key.clone());
-                        enqueue_cached(&settings, &mut queue, &mut queued, &visited, item.depth, &cached.followers, &cached.following);
+                        enqueue_cached(&settings, &mut queue, &mut queued, &visited, item.depth, &cached.followers, &cached.following, &mut depth_counts);
+                        state.0.runtime.queue_size.store(queue.len() as u64, Ordering::Relaxed);
+                        state.0.runtime.queue_depth_size.store(
+                            *depth_counts.get(&(state.0.runtime.current_depth.load(Ordering::Relaxed) as u32)).unwrap_or(&0) as u64,
+                            Ordering::Relaxed,
+                        );
                         state.log("info", format!("skip scanned @{} (depth {})", cached.username, item.depth)).await;
                         continue;
                     }
@@ -159,7 +169,14 @@ pub async fn run_crawl(state: AppState, resume: bool) -> Result<()> {
             &mut queued,
             &mut crawled_count,
             &mut visited,
+            &mut depth_counts,
         ).await;
+        state.0.runtime.queue_size.store(queue.len() as u64, Ordering::Relaxed);
+        let cur_depth = state.0.runtime.current_depth.load(Ordering::Relaxed) as u32;
+        state.0.runtime.queue_depth_size.store(
+            *depth_counts.get(&cur_depth).unwrap_or(&0) as u64,
+            Ordering::Relaxed,
+        );
 
         let profile_boundary = crawled_count != last_checkpoint_count && crawled_count % checkpoint_profiles == 0;
         if profile_boundary || last_checkpoint.elapsed() >= checkpoint_interval {
@@ -186,6 +203,7 @@ pub async fn run_crawl(state: AppState, resume: bool) -> Result<()> {
         &mut queued,
         &mut crawled_count,
         &mut visited,
+        &mut depth_counts,
     ).await;
 
     save_checkpoint(&state, &settings.start_username, &visited, &queue, crawled_count).await;
@@ -206,6 +224,7 @@ async fn process_outcomes(
     queued: &mut HashSet<String>,
     crawled_count: &mut u64,
     visited: &mut HashSet<String>,
+    depth_counts: &mut HashMap<u32, usize>,
 ) {
     {
         let batch: Vec<(&Profile, &[Friend], &[Friend], u32, bool)> = outcomes
@@ -238,7 +257,14 @@ async fn process_outcomes(
         if let Some(profile) = outcome.profile {
             *crawled_count += 1;
             state.0.runtime.crawled_this_run.store(*crawled_count, Ordering::Relaxed);
-            state.0.runtime.current_depth.store(outcome.depth as u64, Ordering::Relaxed);
+            let prev_depth = state.0.runtime.current_depth.load(Ordering::Relaxed) as u32;
+            if outcome.depth >= prev_depth {
+                state.0.runtime.current_depth.store(outcome.depth as u64, Ordering::Relaxed);
+                state.0.runtime.queue_depth_size.store(
+                    *depth_counts.get(&outcome.depth).unwrap_or(&0) as u64,
+                    Ordering::Relaxed,
+                );
+            }
             *state.0.runtime.last_user.write().await = profile.username.clone();
 
             if let Some(err) = &outcome.error {
@@ -248,16 +274,38 @@ async fn process_outcomes(
                 )).await;
             }
 
+            // Live Gephi graph streaming for completed profiles (non-blocking)
+            if settings.plugin_gephi && settings.gephi_enabled {
+                let events = {
+                    let mut tracker = state.0.gephi_tracker.lock();
+                    tracker.profile_events(
+                        &profile,
+                        &outcome.followers,
+                        &outcome.following,
+                        outcome.depth,
+                        &settings.start_username,
+                    )
+                };
+                if !events.is_empty() {
+                    let gs = settings.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = crate::gephi::push_live_events(&gs, events).await {
+                            tracing::debug!("Gephi live stream push failed: {}", e);
+                        }
+                    });
+                }
+            }
+
             let include_followers = settings.crawl_direction == "both" || settings.crawl_direction == "followers";
             let include_following = settings.crawl_direction == "both" || settings.crawl_direction == "following";
             if include_followers {
                 for f in &outcome.followers {
-                    enqueue_neighbor(settings, queue, queued, visited, outcome.depth, &f.username, f.user_id.as_deref());
+                    enqueue_neighbor(settings, queue, queued, visited, outcome.depth, &f.username, f.user_id.as_deref(), depth_counts);
                 }
             }
             if include_following {
                 for f in &outcome.following {
-                    enqueue_neighbor(settings, queue, queued, visited, outcome.depth, &f.username, f.user_id.as_deref());
+                    enqueue_neighbor(settings, queue, queued, visited, outcome.depth, &f.username, f.user_id.as_deref(), depth_counts);
                 }
             }
 
@@ -265,8 +313,6 @@ async fn process_outcomes(
                 "crawled @{} (depth {}, +{} followers, +{} following, queue={})",
                 profile.username, outcome.depth, outcome.followers.len(), outcome.following.len(), queue.len()
             )).await;
-
-            maybe_discord_progress(state, *crawled_count).await;
         } else if let Some(err) = &outcome.error {
             state.log("warn", format!("@{}: {}", outcome.username, err)).await;
             if outcome.rate_limited {
@@ -281,6 +327,7 @@ async fn process_outcomes(
                             user_id_hint: outcome.user_id.clone(),
                             retries: next_retries,
                         });
+                        *depth_counts.entry(outcome.depth).or_insert(0) += 1;
                     }
                     backoff_ms(500, outcome.attempt.max(1)).await;
                 } else {
@@ -468,7 +515,7 @@ async fn crawl_one(state: AppState, client: DuolingoClient, item: QueueItem, dir
     })
 }
 
-fn next_item(queue: &mut VecDeque<QueueItem>, queued: &mut HashSet<String>, order: &str) -> Option<QueueItem> {
+fn next_item(queue: &mut VecDeque<QueueItem>, queued: &mut HashSet<String>, order: &str, depth_counts: &mut HashMap<u32, usize>) -> Option<QueueItem> {
     let item = match order {
         "dfs" => queue.pop_back(),
         "random" => {
@@ -481,6 +528,9 @@ fn next_item(queue: &mut VecDeque<QueueItem>, queued: &mut HashSet<String>, orde
     };
     if let Some(ref it) = item {
         queued.remove(&it.username.to_lowercase());
+        if let Some(c) = depth_counts.get_mut(&it.depth) {
+            if *c > 0 { *c -= 1; }
+        }
     }
     item
 }
@@ -493,6 +543,7 @@ fn enqueue_neighbor(
     depth: u32,
     name: &str,
     user_id: Option<&str>,
+    depth_counts: &mut HashMap<u32, usize>,
 ) {
     let next_depth = depth + 1;
     if let Some(max_depth) = settings.max_depth {
@@ -507,6 +558,7 @@ fn enqueue_neighbor(
         user_id_hint: user_id.map(|s| s.to_string()),
         retries: 0,
     });
+    *depth_counts.entry(next_depth).or_insert(0) += 1;
 }
 
 fn enqueue_cached(
@@ -517,17 +569,18 @@ fn enqueue_cached(
     depth: u32,
     followers: &[String],
     following: &[String],
+    depth_counts: &mut HashMap<u32, usize>,
 ) {
     let include_followers = settings.crawl_direction == "both" || settings.crawl_direction == "followers";
     let include_following = settings.crawl_direction == "both" || settings.crawl_direction == "following";
     if include_followers {
         for n in followers {
-            enqueue_neighbor(settings, queue, queued, visited, depth, n, None);
+            enqueue_neighbor(settings, queue, queued, visited, depth, n, None, depth_counts);
         }
     }
     if include_following {
         for n in following {
-            enqueue_neighbor(settings, queue, queued, visited, depth, n, None);
+            enqueue_neighbor(settings, queue, queued, visited, depth, n, None, depth_counts);
         }
     }
 }
@@ -540,20 +593,67 @@ async fn save_checkpoint(state: &AppState, start: &str, visited: &HashSet<String
     }
 }
 
-async fn maybe_discord_progress(state: &AppState, crawled_count: u64) {
+/// Background streak/profile backfill for frontier users. Uses profile-only
+/// updates so `crawled` stays untouched and later crawls can still expand them.
+pub async fn run_backfill(state: AppState, users: Vec<String>) -> Result<()> {
     let settings = state.settings().await;
-    if !settings.plugin_discord || !settings.discord_enabled || settings.discord_webhook_url.trim().is_empty() { return; }
-    let step = settings.discord_periodic_profiles.max(1);
-    if crawled_count == 0 || crawled_count % step != 0 { return; }
-    let stats = state.0.db.stats().unwrap_or_default();
-    let msg = format!(
-        "Progress: crawled {} profiles this run | DB users={} edges={} crawled={}",
-        crawled_count, stats.users, stats.edges, stats.crawled
-    );
-    let url = settings.discord_webhook_url.clone();
-    tokio::spawn(async move {
-        if let Err(e) = crate::discord::send_webhook(&url, &msg).await {
-            tracing::warn!("Discord progress webhook failed: {}", e);
+    let client = DuolingoClient::new_config(&settings.jwt_token, settings.use_simulation)
+        .unwrap_or_else(|_| state.0.http.clone());
+    let total = users.len();
+    let mut updated = 0usize;
+    state.log("info", format!("Backfilling full profiles & streaks for {} outer-edge users...", total)).await;
+    let delay_ms = (settings.request_delay_ms / 2).max(8);
+    for (idx, uname) in users.iter().enumerate() {
+        if state.0.runtime.stop_requested.load(Ordering::Relaxed) {
+            state.log("info", "Streak backfill stopped by user.").await;
+            break;
         }
-    });
+        let hint = state.0.db.get_known_user_id(uname).ok().flatten();
+        match client.fetch_profile(uname, hint.as_deref()).await {
+            Ok(Some(profile)) => {
+                let actual = profile.username.clone();
+                match state.0.db.update_user_profile_only(&profile) {
+                    Ok(_) => {
+                        updated += 1;
+                        state.0.runtime.crawled_this_run.store(updated as u64, Ordering::Relaxed);
+                        *state.0.runtime.last_user.write().await = actual.clone();
+                        if settings.plugin_gephi && settings.gephi_enabled {
+                            let events = {
+                                let mut tracker = state.0.gephi_tracker.lock();
+                                tracker.profile_events(&profile, &[], &[], 0, &settings.start_username)
+                            };
+                            if !events.is_empty() {
+                                let gs = settings.clone();
+                                tokio::spawn(async move {
+                                    let _ = crate::gephi::push_live_events(&gs, events).await;
+                                });
+                            }
+                        }
+                        if idx % 5 == 0 || idx + 1 == total {
+                            state.log("info", format!(
+                                "-> [Streak Backfill {}/{}] '{}' -> Streak: {}",
+                                idx + 1, total, actual, profile.streak
+                            )).await;
+                        }
+                    }
+                    Err(e) => {
+                        state.log("warn", format!("[Streak Backfill Warning] '{}': {}", uname, e)).await;
+                    }
+                }
+            }
+            Ok(None) => {
+                if idx % 10 == 0 {
+                    state.log("debug", format!("[Streak Backfill] '{}' not found on Duolingo", uname)).await;
+                }
+            }
+            Err(e) => {
+                state.log("warn", format!("[Streak Backfill Warning] '{}': {}", uname, e)).await;
+            }
+        }
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+    }
+    state.log("info", format!("Backfill complete! Updated {}/{} profiles.", updated, total)).await;
+    Ok(())
 }
