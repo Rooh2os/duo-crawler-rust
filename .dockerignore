@@ -1,0 +1,6 @@
+target
+data
+.git
+python-example
+*.db
+*.db-*

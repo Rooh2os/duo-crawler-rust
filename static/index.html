@@ -1,0 +1,490 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Duo Crawler (Rust)</title>
+  <style>
+    :root{
+      --bg:#0b1020; --panel:#121a33; --panel2:#0f1730; --text:#e8eeff; --muted:#9aa7d6;
+      --accent:#58cc02; --accent2:#1cb0f6; --danger:#ff5d6c; --warn:#ffb020; --border:#253055;
+    }
+    *{box-sizing:border-box}
+    body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,sans-serif;background:linear-gradient(180deg,#0b1020,#0a0f1e);color:var(--text)}
+    header{padding:16px 20px;border-bottom:1px solid var(--border);background:rgba(18,26,51,.9);position:sticky;top:0;backdrop-filter:blur(6px);z-index:10}
+    h1{margin:0;font-size:20px;display:flex;align-items:center;gap:10px}
+    h1 span.badge{font-size:12px;color:#0b1020;background:var(--accent);padding:2px 8px;border-radius:999px;font-weight:700}
+    .sub{color:var(--muted);font-size:13px;margin-top:4px}
+    main{max-width:1400px;margin:0 auto;padding:16px;display:grid;grid-template-columns: 420px 1fr;gap:16px}
+    @media (max-width: 1100px){ main{grid-template-columns:1fr} }
+    .card{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:14px;box-shadow:0 6px 24px rgba(0,0,0,.2)}
+    .card h2{margin:0 0 10px 0;font-size:15px;color:#dbe6ff}
+    .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+    .grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+    label{font-size:12px;color:var(--muted);display:block;margin-bottom:4px}
+    input,select,textarea{width:100%;padding:9px 10px;border-radius:10px;border:1px solid #31406e;background:#0c1430;color:var(--text);outline:none}
+    input:focus,select:focus,textarea:focus{border-color:var(--accent2)}
+    button{padding:9px 12px;border-radius:10px;border:1px solid #35508a;background:#18244a;color:var(--text);cursor:pointer;font-weight:600}
+    button:hover{filter:brightness(1.1)}
+    button.primary{background:#1f6f1a;border-color:#2ea326}
+    button.danger{background:#5a1f2a;border-color:#8a3545}
+    button.warn{background:#5a4218;border-color:#8a6a2a}
+    button.small{padding:6px 9px;font-size:12px}
+    .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+    .stat{background:var(--panel2);border:1px solid var(--border);border-radius:10px;padding:10px}
+    .stat .k{font-size:11px;color:var(--muted)}
+    .stat .v{font-size:20px;font-weight:800;margin-top:4px}
+    .stat .v.green{color:#7cf2a6}
+    .stat .v.blue{color:#7dc8ff}
+    .pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:12px;border:1px solid var(--border);background:#0f1730}
+    .dot{width:8px;height:8px;border-radius:50%;background:#777}
+    .dot.on{background:#58cc02;box-shadow:0 0 0 4px rgba(88,204,2,.12)}
+    .dot.off{background:#ff6b7a}
+    .logs{height:360px;overflow:auto;background:#081022;border:1px solid var(--border);border-radius:10px;padding:10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.45}
+    .log{padding:2px 0;border-bottom:1px dashed rgba(255,255,255,.04)}
+    .log .ts{color:#7f8bb8}
+    .log.error{color:#ff9aa7}
+    .log.warn{color:#ffd27a}
+    .log.info{color:#cfe2ff}
+    .muted{color:var(--muted)}
+    .divider{height:1px;background:var(--border);margin:12px 0}
+    table{width:100%;border-collapse:collapse;font-size:12px}
+    th,td{padding:8px 6px;border-bottom:1px solid #223055;text-align:left;vertical-align:top}
+    th{color:#b9c8ef;font-weight:700}
+    a{color:#8fd3ff}
+    .tabs{display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap}
+    .tab{padding:8px 10px;border-radius:10px;border:1px solid var(--border);background:#0f1730;cursor:pointer;font-size:12px;font-weight:700;color:#c8d7ff}
+    .tab.active{background:#1a2a55;border-color:#3f64b0}
+    .hidden{display:none}
+    .footer-note{font-size:12px;color:var(--muted);margin-top:8px}
+    .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+  </style>
+</head>
+<body>
+  <header>
+    <h1>🦉 Duo Crawler <span class="badge">Rust</span></h1>
+    <div class="sub">Fast Duolingo follower/following network crawler • Web UI • Headless/Docker • Exports • Gephi/Discord/Cluster</div>
+  </header>
+  <main>
+    <div class="col">
+      <div class="card">
+        <h2>Control</h2>
+        <div class="row" style="margin-bottom:10px">
+          <span class="pill"><span id="runDot" class="dot off"></span><span id="runText">Idle</span></span>
+          <span class="pill">Mode: <strong id="modeText" style="margin-left:6px">primary</strong></span>
+          <span class="pill">Last: <strong id="lastUser" class="mono" style="margin-left:6px">-</strong></span>
+        </div>
+        <div class="stats">
+          <div class="stat"><div class="k">Crawled (run)</div><div class="v green" id="stRun">0</div></div>
+          <div class="stat"><div class="k">DB users</div><div class="v blue" id="stUsers">0</div></div>
+          <div class="stat"><div class="k">DB edges</div><div class="v blue" id="stEdges">0</div></div>
+          <div class="stat"><div class="k">Queue</div><div class="v" id="stQueue">0</div></div>
+        </div>
+        <div class="divider"></div>
+        <div class="row">
+          <button class="primary" onclick="startCrawl()">▶ Start</button>
+          <button class="warn" onclick="resumeCrawl()">⏯ Resume</button>
+          <button class="danger" onclick="stopCrawl()">⏹ Stop</button>
+          <button onclick="refreshAll()">↻ Refresh</button>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <button class="small" onclick="clearDb()">🗑 Clear DB</button>
+          <button class="small" onclick="exportData('csv')">Export CSV</button>
+          <button class="small" onclick="exportData('graphml')">GraphML</button>
+          <button class="small" onclick="exportData('gexf')">GEXF</button>
+          <button class="small" onclick="exportData('json')">JSON</button>
+          <button class="small" onclick="exportData('html')">HTML map</button>
+        </div>
+        <div class="footer-note">Tip: for big graphs, use CSV/GraphML/GEXF. The HTML map is capped for browser performance.</div>
+      </div>
+
+      <div class="card" style="margin-top:16px">
+        <h2>Settings</h2>
+        <div class="grid2">
+          <div>
+            <label>Start username</label>
+            <input id="start_username" placeholder="DuoOwl" />
+          </div>
+          <div>
+            <label>Cluster mode</label>
+            <select id="cluster_mode">
+              <option value="primary">Primary (master DB)</option>
+              <option value="worker">Worker (remote crawler)</option>
+            </select>
+          </div>
+        </div>
+        <div class="grid2" style="margin-top:8px">
+          <div>
+            <label>Crawl direction</label>
+            <select id="crawl_direction">
+              <option value="both">Both (followers + following)</option>
+              <option value="followers">Followers only</option>
+              <option value="following">Following only</option>
+            </select>
+          </div>
+          <div>
+            <label>Order</label>
+            <select id="crawl_order">
+              <option value="bfs">BFS (lowest depth first)</option>
+              <option value="dfs">DFS (deepest first)</option>
+              <option value="fifo">FIFO</option>
+              <option value="random">Random</option>
+            </select>
+          </div>
+        </div>
+        <div class="grid2" style="margin-top:8px">
+          <div>
+            <label>Max depth (empty = none)</label>
+            <input id="max_depth" type="number" min="0" placeholder="2" />
+          </div>
+          <div>
+            <label>Max profiles (empty = none)</label>
+            <input id="max_profiles" type="number" min="1" placeholder="200" />
+          </div>
+        </div>
+        <div class="grid2" style="margin-top:8px">
+          <div>
+            <label>Workers (parallel requests)</label>
+            <input id="workers" type="number" min="1" max="128" value="16" />
+          </div>
+          <div>
+            <label>Request delay (ms)</label>
+            <input id="request_delay_ms" type="number" min="0" value="50" />
+          </div>
+        </div>
+        <div class="grid2" style="margin-top:8px">
+          <div>
+            <label>Skip already-scanned profiles</label>
+            <select id="skip_scanned">
+              <option value="true">Yes (fast expand)</option>
+              <option value="false">No</option>
+            </select>
+          </div>
+          <div>
+            <label>Infinite crawl</label>
+            <select id="infinite">
+              <option value="false">No (use limits)</option>
+              <option value="true">Yes (ignore limits)</option>
+            </select>
+          </div>
+        </div>
+        <div style="margin-top:8px">
+          <label>Duolingo JWT token (optional but needed for follower/following lists)</label>
+          <input id="jwt_token" placeholder="Paste jwt_token value" />
+          <div class="muted" id="jwtMasked" style="margin-top:4px"></div>
+        </div>
+
+        <div class="divider"></div>
+        <h2>Cluster (optional)</h2>
+        <div class="grid2">
+          <div>
+            <label>Primary URL (for worker mode)</label>
+            <input id="cluster_primary_url" placeholder="http://100.x.y.z:8000" />
+          </div>
+          <div>
+            <label>Node name</label>
+            <input id="cluster_node_name" placeholder="my-node" />
+          </div>
+        </div>
+        <div class="grid2" style="margin-top:8px">
+          <div>
+            <label>Cluster secret (shared)</label>
+            <input id="cluster_secret" placeholder="optional shared secret" />
+          </div>
+          <div>
+            <label>Batch size (worker lease)</label>
+            <input id="cluster_batch_size" type="number" min="1" max="500" value="32" />
+          </div>
+        </div>
+
+        <div class="divider"></div>
+        <h2>Plugins</h2>
+        <div class="grid2">
+          <div>
+            <label>Discord webhook enabled</label>
+            <select id="discord_enabled"><option value="false">No</option><option value="true">Yes</option></select>
+          </div>
+          <div>
+            <label>Gephi push enabled</label>
+            <select id="gephi_enabled"><option value="false">No</option><option value="true">Yes</option></select>
+          </div>
+        </div>
+        <div style="margin-top:8px">
+          <label>Discord webhook URL</label>
+          <input id="discord_webhook_url" placeholder="https://discord.com/api/webhooks/..." />
+        </div>
+        <div class="grid2" style="margin-top:8px">
+          <div>
+            <label>Gephi host</label>
+            <input id="gephi_host" placeholder="127.0.0.1" />
+          </div>
+          <div>
+            <label>Gephi port / workspace</label>
+            <div class="row" style="gap:6px">
+              <input id="gephi_port" type="number" min="1" value="8080" style="width:40%" />
+              <input id="gephi_workspace" value="workspace1" style="width:60%" />
+            </div>
+          </div>
+        </div>
+
+        <div class="row" style="margin-top:12px">
+          <button class="primary" onclick="saveSettings()">💾 Save settings</button>
+          <button onclick="loadSettings()">Reload</button>
+          <button class="small" onclick="testDiscord()">Test Discord</button>
+        </div>
+        <div class="footer-note">Settings are saved to <span class="mono">duolingo_crawler_settings.json</span> in the data directory.</div>
+      </div>
+    </div>
+
+    <div class="col">
+      <div class="card">
+        <div class="tabs">
+          <div class="tab active" id="tab-logs" onclick="showTab('logs')">Live logs</div>
+          <div class="tab" id="tab-profile" onclick="showTab('profile')">Profile explorer</div>
+          <div class="tab" id="tab-cluster" onclick="showTab('cluster')">Cluster</div>
+          <div class="tab" id="tab-help" onclick="showTab('help')">Help / API</div>
+        </div>
+
+        <div id="panel-logs">
+          <div class="row" style="margin-bottom:8px;justify-content:space-between">
+            <div class="muted">Auto-refreshing. Shows crawler events and errors.</div>
+            <button class="small" onclick="clearLogsUi()">Clear view</button>
+          </div>
+          <div class="logs" id="logs"></div>
+        </div>
+
+        <div id="panel-profile" class="hidden">
+          <div class="row" style="margin-bottom:10px">
+            <input id="lookupUser" placeholder="Enter Duolingo username (e.g. DuoOwl)" style="max-width:340px" />
+            <button class="primary" onclick="lookupProfile()">Lookup</button>
+          </div>
+          <div id="profileOut" class="muted">Lookup a user to see profile details and follower/following lists.</div>
+        </div>
+
+        <div id="panel-cluster" class="hidden">
+          <div class="muted" style="margin-bottom:8px">Workers that have leased/submitted tasks (primary mode). Workers poll <span class="mono">/api/cluster/lease</span> and post results to <span class="mono">/api/cluster/submit</span>.</div>
+          <div id="clusterOut" class="muted">No workers yet.</div>
+        </div>
+
+        <div id="panel-help" class="hidden">
+          <div class="muted" style="line-height:1.7">
+            <p><strong>Quick start (local):</strong></p>
+            <pre class="mono" style="white-space:pre-wrap;background:#081022;padding:10px;border-radius:8px;border:1px solid var(--border)">cargo run --release -- --data-dir ./data
+# then open http://localhost:8000</pre>
+            <p><strong>Headless (Docker/autostart):</strong> set <span class="mono">DUO_HEADLESS=1</span> and <span class="mono">DUO_AUTOSTART=1</span>, and pass settings via env or precreated settings file in <span class="mono">/data</span>.</p>
+            <p><strong>JWT token:</strong> needed for follower/following endpoints. Copy the <span class="mono">jwt_token</span> cookie from duolingo.com while logged in and paste it in Settings.</p>
+            <p><strong>API endpoints:</strong></p>
+            <ul>
+              <li><span class="mono">GET /api/status</span> — status + stats</li>
+              <li><span class="mono">GET/POST /api/settings</span> — read/update settings</li>
+              <li><span class="mono">POST /api/crawl/start|resume|stop</span></li>
+              <li><span class="mono">GET /api/profile/&lt;username&gt;</span></li>
+              <li><span class="mono">GET /api/export/{csv,json,graphml,gexf,html}</span></li>
+              <li><span class="mono">POST /api/cluster/lease</span>, <span class="mono">/api/cluster/submit</span> (worker mode uses these)</li>
+            </ul>
+            <p><strong>Cluster:</strong> run one primary (saves DB). Run workers with <span class="mono">cluster_mode=worker</span> and <span class="mono">cluster_primary_url</span> pointing to the primary. Workers crawl and send results back.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+<script>
+let lastLogSeq = 0;
+let logs = [];
+
+function showTab(name){
+  for(const t of ['logs','profile','cluster','help']){
+    document.getElementById('tab-'+t).classList.toggle('active', t===name);
+    document.getElementById('panel-'+t).classList.toggle('hidden', t!==name);
+  }
+}
+function esc(s){ return (s??'').toString().replace(/[&<>"']/g, c=>({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c])); }
+
+async function api(path, opts={}){
+  const r = await fetch(path, {headers:{'Content-Type':'application/json'}, ...opts});
+  const t = await r.text();
+  let j; try{ j = JSON.parse(t); } catch { j = {ok:false,error:t}; }
+  if(!r.ok) throw new Error(j.error || j.message || ('HTTP '+r.status));
+  return j;
+}
+
+async function refreshStatus(){
+  try{
+    const j = await api('/api/status');
+    const s = j.status;
+    document.getElementById('runDot').className = 'dot ' + (s.running ? 'on':'off');
+    document.getElementById('runText').textContent = s.running ? (s.paused ? 'Paused':'Running') : 'Idle';
+    document.getElementById('modeText').textContent = s.mode || 'primary';
+    document.getElementById('lastUser').textContent = s.last_user || '-';
+    document.getElementById('stRun').textContent = s.crawled_this_run ?? 0;
+    document.getElementById('stUsers').textContent = s.stats?.users ?? 0;
+    document.getElementById('stEdges').textContent = s.stats?.edges ?? 0;
+    document.getElementById('stQueue').textContent = s.checkpoint?.queue_count ?? s.queue_size ?? 0;
+    renderCluster(s.workers||[]);
+  }catch(e){ /* ignore transient */ }
+}
+
+async function refreshLogs(){
+  try{
+    const j = await api('/api/logs?since='+lastLogSeq);
+    const newLogs = j.logs || [];
+    if(newLogs.length){
+      for(const l of newLogs){ logs.push(l); lastLogSeq = Math.max(lastLogSeq, l.seq); }
+      if(logs.length>1500) logs = logs.slice(-1200);
+      renderLogs();
+    }
+  }catch(e){}
+}
+function renderLogs(){
+  const el = document.getElementById('logs');
+  el.innerHTML = logs.map(l=>`<div class="log ${esc(l.level)}"><span class="ts">[${esc(l.ts.replace('T',' ').replace('Z',''))}]</span> <span class="lvl">${esc(l.level.toUpperCase())}</span> — ${esc(l.msg)}</div>`).join('');
+  el.scrollTop = el.scrollHeight;
+}
+function clearLogsUi(){ logs=[]; renderLogs(); }
+
+async function loadSettings(){
+  const j = await api('/api/settings');
+  const s = j.settings || {};
+  const set = (id,val)=>{ const el=document.getElementById(id); if(!el) return; if(el.tagName==='SELECT') el.value = String(val); else el.value = (val ?? ''); };
+  set('start_username', s.start_username);
+  set('cluster_mode', s.cluster_mode);
+  set('crawl_direction', s.crawl_direction);
+  set('crawl_order', s.crawl_order);
+  set('max_depth', s.max_depth ?? '');
+  set('max_profiles', s.max_profiles ?? '');
+  set('workers', s.workers);
+  set('request_delay_ms', s.request_delay_ms);
+  set('skip_scanned', s.skip_scanned);
+  set('infinite', s.infinite);
+  // don't overwrite jwt if already typed and server masked only
+  if(s.jwt_token && !s.jwt_token_masked) set('jwt_token', s.jwt_token);
+  document.getElementById('jwtMasked').textContent = s.jwt_token_masked ? ('Stored token: '+s.jwt_token_masked+' (leave blank to keep existing)') : '';
+  set('cluster_primary_url', s.cluster_primary_url);
+  set('cluster_node_name', s.cluster_node_name);
+  set('cluster_secret', s.cluster_secret);
+  set('cluster_batch_size', s.cluster_batch_size);
+  set('discord_enabled', s.discord_enabled);
+  set('discord_webhook_url', s.discord_webhook_url);
+  set('gephi_enabled', s.gephi_enabled);
+  set('gephi_host', s.gephi_host);
+  set('gephi_port', s.gephi_port);
+  set('gephi_workspace', s.gephi_workspace);
+}
+
+function val(id){ return document.getElementById(id).value; }
+function boolVal(id){ return val(id) === 'true'; }
+function numOrNull(id){ const v = val(id).trim(); if(v==='') return null; const n = Number(v); return Number.isFinite(n)? n : null; }
+
+async function saveSettings(){
+  // We need to send full Settings shape; load current then overlay
+  const cur = (await api('/api/settings')).settings;
+  const s = {...cur};
+  s.start_username = val('start_username').trim();
+  s.cluster_mode = val('cluster_mode');
+  s.crawl_direction = val('crawl_direction');
+  s.crawl_order = val('crawl_order');
+  s.max_depth = numOrNull('max_depth');
+  s.max_profiles = numOrNull('max_profiles');
+  s.workers = Number(val('workers')||16);
+  s.request_delay_ms = Number(val('request_delay_ms')||0);
+  s.skip_scanned = boolVal('skip_scanned');
+  s.infinite = boolVal('infinite');
+  const jwt = val('jwt_token').trim();
+  if(jwt) s.jwt_token = jwt; // else keep existing
+  s.cluster_primary_url = val('cluster_primary_url').trim();
+  s.cluster_node_name = val('cluster_node_name').trim();
+  s.cluster_secret = val('cluster_secret');
+  s.cluster_batch_size = Number(val('cluster_batch_size')||32);
+  s.discord_enabled = boolVal('discord_enabled');
+  s.discord_webhook_url = val('discord_webhook_url').trim();
+  s.gephi_enabled = boolVal('gephi_enabled');
+  s.gephi_host = val('gephi_host').trim();
+  s.gephi_port = Number(val('gephi_port')||8080);
+  s.gephi_workspace = val('gephi_workspace').trim();
+  // keep plugins on by default
+  s.plugin_cluster = true; s.plugin_discord = true; s.plugin_gephi = true; s.plugin_exports = true;
+  await api('/api/settings', {method:'POST', body: JSON.stringify(s)});
+  document.getElementById('jwt_token').value = '';
+  await loadSettings();
+  alert('Settings saved.');
+}
+
+async function startCrawl(){ try{ await saveSettingsQuiet(); const j=await api('/api/crawl/start',{method:'POST'}); await refreshAll(); } catch(e){ alert(e.message); } }
+async function resumeCrawl(){ try{ const j=await api('/api/crawl/resume',{method:'POST'}); await refreshAll(); } catch(e){ alert(e.message); } }
+async function stopCrawl(){ try{ const j=await api('/api/crawl/stop',{method:'POST'}); await refreshAll(); } catch(e){ alert(e.message); } }
+async function clearDb(){ if(!confirm('Clear the entire SQLite database? This cannot be undone.')) return; try{ await api('/api/db/clear',{method:'POST'}); await refreshAll(); } catch(e){ alert(e.message); } }
+async function saveSettingsQuiet(){ try{ await saveSettings(); } catch(e){ console.warn(e); } }
+
+function exportData(kind){ window.location = '/api/export/' + kind; }
+
+async function lookupProfile(){
+  const u = val('lookupUser').trim();
+  if(!u) return;
+  const out = document.getElementById('profileOut');
+  out.innerHTML = '<span class="muted">Loading...</span>';
+  try{
+    const j = await api('/api/profile/' + encodeURIComponent(u));
+    const p = j.profile;
+    if(!p || !p.found){ out.innerHTML = '<span class="muted">Not found.</span>'; return; }
+    const prof = p.profile || {};
+    const courses = (prof.courses||[]).map(c=>`<tr><td>${esc(c.title)}</td><td>${esc(c.learning_language||'')}</td><td>${esc(c.from_language||'')}</td><td>${esc(c.xp)}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No courses</td></tr>';
+    const frows = (p.followers||[]).slice(0,500).map(f=>`<tr><td><a href="#" onclick="quickLookup('${esc(f.username)}');return false;">${esc(f.username)}</a></td><td>${esc(f.display_name||'')}</td><td>${esc(f.total_xp??'')}</td></tr>`).join('') || '<tr><td colspan="3" class="muted">None / not visible</td></tr>';
+    const grows = (p.following||[]).slice(0,500).map(f=>`<tr><td><a href="#" onclick="quickLookup('${esc(f.username)}');return false;">${esc(f.username)}</a></td><td>${esc(f.display_name||'')}</td><td>${esc(f.total_xp??'')}</td></tr>`).join('') || '<tr><td colspan="3" class="muted">None / not visible</td></tr>';
+    out.innerHTML = `
+      <div class="row" style="align-items:flex-start;gap:16px">
+        <div style="flex:1">
+          <div style="font-size:20px;font-weight:800">${esc(prof.display_name || prof.username || '')}</div>
+          <div class="muted">@${esc(prof.username||'')} ${prof.user_id? '• id '+esc(prof.user_id):''}</div>
+          <div style="margin-top:8px">${esc(prof.bio||'')}</div>
+          <div style="margin-top:10px" class="row">
+            <span class="pill">XP: <strong style="margin-left:6px">${esc(prof.total_xp??0)}</strong></span>
+            <span class="pill">Streak: <strong style="margin-left:6px">${esc(prof.streak??0)}</strong></span>
+            <span class="pill">Lang: <strong style="margin-left:6px">${esc(prof.learning_language||'-')}</strong></span>
+            <span class="pill">Plus: <strong style="margin-left:6px">${prof.has_plus?'yes':'no'}</strong></span>
+          </div>
+          ${p.error? `<div class="muted" style="margin-top:8px">${esc(p.error)}</div>`:''}
+        </div>
+      </div>
+      <div class="divider"></div>
+      <div class="grid2">
+        <div>
+          <h2>Followers (${(p.followers||[]).length})</h2>
+          <div style="max-height:260px;overflow:auto"><table><thead><tr><th>Username</th><th>Name</th><th>XP</th></tr></thead><tbody>${frows}</tbody></table></div>
+        </div>
+        <div>
+          <h2>Following (${(p.following||[]).length})</h2>
+          <div style="max-height:260px;overflow:auto"><table><thead><tr><th>Username</th><th>Name</th><th>XP</th></tr></thead><tbody>${grows}</tbody></table></div>
+        </div>
+      </div>
+      <div class="divider"></div>
+      <h2>Courses</h2>
+      <div style="max-height:260px;overflow:auto"><table><thead><tr><th>Title</th><th>Learning</th><th>From</th><th>XP</th></tr></thead><tbody>${courses}</tbody></table></div>
+    `;
+  }catch(e){ out.innerHTML = `<span style="color:#ff9aa7">${esc(e.message)}</span>`; }
+}
+function quickLookup(u){ document.getElementById('lookupUser').value=u; showTab('profile'); lookupProfile(); }
+
+function renderCluster(workers){
+  const el = document.getElementById('clusterOut');
+  if(!workers || !workers.length){ el.innerHTML = '<span class="muted">No workers seen yet.</span>'; return; }
+  const rows = workers.map(w=>`<tr><td>${esc(w.node_name)}</td><td class="mono">${esc(w.ip||'')}</td><td>${esc(w.crawled)}</td><td>${esc(w.in_flight)}</td><td>${esc((w.rate_per_min||0).toFixed? w.rate_per_min.toFixed(1): w.rate_per_min)}</td><td>${w.online?'<span style="color:#7cf2a6">online</span>':'<span class="muted">offline</span>'}</td></tr>`).join('');
+  el.innerHTML = `<table><thead><tr><th>Node</th><th>IP</th><th>Crawled</th><th>In flight</th><th>Rate/min</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+async function testDiscord(){
+  try{
+    const url = val('discord_webhook_url').trim();
+    await api('/api/discord/webhook-test', {method:'POST', body: JSON.stringify({url, message:'Duo Crawler (Rust) webhook test ✅'})});
+    alert('Discord webhook sent (if URL was valid).');
+  }catch(e){ alert(e.message); }
+}
+
+async function refreshAll(){ await Promise.all([refreshStatus(), refreshLogs(), loadSettings()]); }
+
+refreshAll();
+setInterval(refreshStatus, 1500);
+setInterval(refreshLogs, 1200);
+</script>
+</body>
+</html>
