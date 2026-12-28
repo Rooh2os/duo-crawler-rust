@@ -1,6 +1,11 @@
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+use crate::json_util::{push_i64, push_json_escaped, push_json_str};
+use std::io::Write;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::config::Settings;
 use crate::db::Db;
@@ -200,60 +205,245 @@ impl GephiTracker {
     }
 }
 
-/// Build full snapshot events from SQLite, independent of the live tracker.
-pub fn build_full_database_events(db: &Db, start_username: &str) -> Result<(Vec<Value>, usize, usize)> {
-    let users = db.all_users_for_export()?;
-    let edges = db.all_edges_for_export()?;
-    let mut tracker = GephiTracker::default();
+struct FnvHasher(u64);
+
+impl Hasher for FnvHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        self.0 = h;
+    }
+}
+
+impl Default for FnvHasher {
+    fn default() -> Self {
+        Self(0xcbf29ce484222325)
+    }
+}
+
+type FnvBuild = BuildHasherDefault<FnvHasher>;
+
+fn push_node_event(
+    buf: &mut Vec<u8>,
+    username: &str,
+    display_name: &str,
+    user_id: &str,
+    streak: i64,
+    total_xp: i64,
+    learning_language: &str,
+    role: &str,
+    depth: Option<i64>,
+) -> Result<()> {
+    let depth_val = depth.unwrap_or(-1);
+    let (r, g, b, size) = match role {
+        "start" => ("0.35", "0.8", "0.01", "22.0"),
+        "inspected" => ("0.11", "0.69", "0.96", "16.0"),
+        _ => ("0.38", "0.78", "0.98", "11.0"),
+    };
+    let display = if display_name.is_empty() { username } else { display_name };
+    let lang = if learning_language.is_empty() { "unknown" } else { learning_language };
+    buf.clear();
+    buf.extend_from_slice(b"{\"an\":{\"label\":");
+    push_json_str(buf, username);
+    buf.extend_from_slice(b",\"display_name\":");
+    push_json_str(buf, display);
+    buf.extend_from_slice(b",\"user_id\":");
+    push_json_str(buf, user_id);
+    buf.extend_from_slice(b",\"streak\":");
+    push_i64(buf, streak);
+    buf.extend_from_slice(b",\"total_xp\":");
+    push_i64(buf, total_xp);
+    buf.extend_from_slice(b",\"learning_language\":");
+    push_json_str(buf, lang);
+    buf.extend_from_slice(b",\"depth\":");
+    push_i64(buf, depth_val);
+    buf.extend_from_slice(b",\"depth_layer\":");
+    if depth_val >= 0 {
+        buf.extend_from_slice(b"\"Depth ");
+        push_i64(buf, depth_val);
+        buf.push(b'"');
+    } else {
+        buf.extend_from_slice(b"\"Unknown\"");
+    }
+    buf.extend_from_slice(if role == "start" || role == "inspected" {
+        b",\"profile_inspected\":true,\"r\":"
+    } else {
+        b",\"profile_inspected\":false,\"r\":"
+    });
+    buf.extend_from_slice(r.as_bytes());
+    buf.extend_from_slice(b",\"g\":");
+    buf.extend_from_slice(g.as_bytes());
+    buf.extend_from_slice(b",\"b\":");
+    buf.extend_from_slice(b.as_bytes());
+    buf.extend_from_slice(b",\"size\":");
+    buf.extend_from_slice(size.as_bytes());
+    buf.extend_from_slice(b"}}");
+    Ok(())
+}
+
+fn push_edge_event(buf: &mut Vec<u8>, src: &str, dst: &str) -> Result<()> {
+    buf.clear();
+    buf.extend_from_slice(b"{\"ae\":{\"");
+    // Build the `<src>-><dst>` edge id without allocating an intermediate String.
+    push_json_escaped(buf, src);
+    buf.extend_from_slice(b"->");
+    push_json_escaped(buf, dst);
+    buf.extend_from_slice(b"\":{\"source\":");
+    push_json_str(buf, src);
+    buf.extend_from_slice(b",\"target\":");
+    push_json_str(buf, dst);
+    buf.extend_from_slice(b",\"directed\":true,\"weight\":1.0}}}");
+    Ok(())
+}
+
+#[inline]
+fn lowercase_into(s: &str, buf: &mut String) {
+    buf.clear();
+    if s.is_ascii() {
+        buf.reserve(s.len());
+        for &b in s.as_bytes() {
+            buf.push(b.to_ascii_lowercase() as char);
+        }
+    } else {
+        buf.extend(s.chars().flat_map(|c| c.to_lowercase()));
+    }
+}
+
+/// Stream Gephi Graph Streaming events (`an` nodes, then `ae` edges) directly
+/// from SQLite as pre-encoded JSON bytes. This avoids materializing millions of
+/// serde_json Values/strings in memory and skips a second serialization pass
+/// when pushing a full snapshot to Gephi.
+pub fn stream_full_event_bytes<F>(db: &Db, start_username: &str, emit: &mut F) -> Result<(usize, usize)>
+where
+    F: FnMut(&[u8]) -> Result<()>,
+{
     let start_low = start_username.trim().to_lowercase();
-    let mut events = Vec::new();
-    for u in &users {
-        let uname = u.get("username").and_then(|v| v.as_str()).unwrap_or("");
-        if uname.is_empty() { continue; }
-        let crawled = u.get("crawled").and_then(|v| v.as_bool()).unwrap_or(false);
-        let role = if !start_low.is_empty() && uname.to_lowercase() == start_low {
+    let mut canonical: HashMap<String, Rc<str>, FnvBuild> = HashMap::default();
+    let mut users_count = 0usize;
+    let mut buf: Vec<u8> = Vec::with_capacity(512);
+
+    db.for_each_export_user(None, &mut |u| {
+        if u.username.is_empty() {
+            return Ok(());
+        }
+        let low = u.username.to_lowercase();
+        if canonical.contains_key(&low) {
+            return Ok(());
+        }
+        let role = if !start_low.is_empty() && low == start_low {
             "start"
-        } else if crawled {
+        } else if u.crawled {
             "inspected"
         } else {
             "discovered"
         };
-        let depth = u.get("discovered_depth").and_then(|v| v.as_i64());
-        if let Some(ev) = tracker.build_node_event(
-            uname,
-            u.get("display_name").and_then(|v| v.as_str()).unwrap_or(""),
-            u.get("user_id").and_then(|v| v.as_str()).unwrap_or(""),
-            u.get("streak").and_then(|v| v.as_i64()).unwrap_or(0),
-            u.get("total_xp").and_then(|v| v.as_i64()).unwrap_or(0),
-            u.get("learning_language").and_then(|v| v.as_str()).unwrap_or("unknown"),
+        let id: Rc<str> = Rc::from(u.username.as_str());
+        canonical.insert(low, id.clone());
+        push_node_event(
+            &mut buf,
+            &id,
+            u.display_name.as_deref().unwrap_or(""),
+            u.user_id.as_deref().unwrap_or(""),
+            u.streak,
+            u.total_xp,
+            u.learning_language.as_deref().unwrap_or("unknown"),
             role,
-            depth,
-        ) {
-            events.push(ev);
+            u.discovered_depth,
+        )?;
+        emit(&buf)?;
+        users_count += 1;
+        Ok(())
+    })?;
+
+    let mut edge_count = 0usize;
+    let mut lookup = String::with_capacity(64);
+    db.for_each_export_edge(&mut |s, t| {
+        if s.eq_ignore_ascii_case(t) {
+            return Ok(());
         }
+        lowercase_into(s, &mut lookup);
+        let s_id: Rc<str> = match canonical.get(lookup.as_str()) {
+            Some(v) => v.clone(),
+            None => {
+                let low = lookup.clone();
+                let id: Rc<str> = Rc::from(s);
+                canonical.insert(low, id.clone());
+                push_node_event(&mut buf, &id, "", "", 0, 0, "unknown", "discovered", None)?;
+                emit(&buf)?;
+                users_count += 1;
+                id
+            }
+        };
+        lowercase_into(t, &mut lookup);
+        let t_id: Rc<str> = match canonical.get(lookup.as_str()) {
+            Some(v) => v.clone(),
+            None => {
+                let low = lookup.clone();
+                let id: Rc<str> = Rc::from(t);
+                canonical.insert(low, id.clone());
+                push_node_event(&mut buf, &id, "", "", 0, 0, "unknown", "discovered", None)?;
+                emit(&buf)?;
+                users_count += 1;
+                id
+            }
+        };
+        if s_id.eq_ignore_ascii_case(&t_id) {
+            return Ok(());
+        }
+        push_edge_event(&mut buf, &s_id, &t_id)?;
+        emit(&buf)?;
+        edge_count += 1;
+        Ok(())
+    })?;
+
+    Ok((users_count, edge_count))
+}
+
+pub fn write_stream<W: Write>(db: &Db, start_username: &str, out: &mut W) -> Result<()> {
+    const FLUSH_AT: usize = 512 * 1024;
+    let mut batch: Vec<u8> = Vec::with_capacity(FLUSH_AT + 2048);
+    stream_full_event_bytes(db, start_username, &mut |line| {
+        batch.extend_from_slice(line);
+        batch.extend_from_slice(b"\r\n");
+        if batch.len() >= FLUSH_AT {
+            out.write_all(&batch)?;
+            batch.clear();
+        }
+        Ok(())
+    })?;
+    if !batch.is_empty() {
+        out.write_all(&batch)?;
     }
-    for (s, t) in &edges {
-        events.extend(tracker.build_edge_events(s, t));
-    }
-    Ok((events, users.len(), edges.len()))
+    Ok(())
+}
+
+/// Kept for callers/tests that want an in-memory body; prefer `write_stream`
+/// or the streaming HTTP endpoint on large databases.
+pub fn stream_body(db: &Db, start_username: &str) -> Result<String> {
+    let mut buf = Vec::new();
+    write_stream(db, start_username, &mut buf)?;
+    Ok(String::from_utf8(buf)?)
 }
 
 fn encode_events(events: &[Value]) -> String {
-    let mut out = String::with_capacity(events.len() * 96);
-    for ev in events {
+    let mut out = String::new();
+    for (i, ev) in events.iter().enumerate() {
+        if i > 0 {
+            out.push_str("\r\n");
+        }
         out.push_str(&ev.to_string());
-        out.push_str("\r\n");
     }
     out
 }
 
-pub fn stream_body(db: &Db, start_username: &str) -> Result<String> {
-    let (events, _, _) = build_full_database_events(db, start_username)?;
-    Ok(encode_events(&events))
-}
-
-async fn post_events(settings: &Settings, events: &[Value]) -> Result<String> {
-    if events.is_empty() {
+async fn post_payload(settings: &Settings, payload: Vec<u8>) -> Result<String> {
+    if payload.is_empty() {
         return Ok("No events to send.".into());
     }
     let workspace = settings.gephi_workspace.trim().trim_matches('/');
@@ -269,7 +459,6 @@ async fn post_events(settings: &Settings, events: &[Value]) -> Result<String> {
         if h.is_empty() { "127.0.0.1" } else { h }
     };
     let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(8)).build()?;
-    let payload = encode_events(events);
     let mut last_err = String::from("Gephi unreachable");
     for ws in candidates {
         let url = format!("http://{}:{}/{}/?operation=updateGraph", host, settings.gephi_port, ws);
@@ -292,6 +481,13 @@ async fn post_events(settings: &Settings, events: &[Value]) -> Result<String> {
     Err(anyhow!(last_err))
 }
 
+async fn post_events(settings: &Settings, events: &[Value]) -> Result<String> {
+    if events.is_empty() {
+        return Ok("No events to send.".into());
+    }
+    post_payload(settings, encode_events(events).into_bytes()).await
+}
+
 pub async fn test_connection(settings: &Settings) -> Result<String> {
     let events = vec![json!({"dn": {"filter": "NONE_TEST"}})];
     post_events(settings, &events).await
@@ -303,12 +499,50 @@ pub async fn clear_workspace(settings: &Settings) -> Result<String> {
     Ok("Cleared all nodes & edges in Gephi.".into())
 }
 
-pub async fn sync_entire_database(settings: &Settings, db: &Db) -> Result<String> {
-    let (events, users, edges) = build_full_database_events(db, &settings.start_username)?;
-    if events.is_empty() {
+pub async fn sync_entire_database(settings: &Settings, db: Arc<Db>) -> Result<String> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+    let start_username = settings.start_username.clone();
+    let producer = tokio::task::spawn_blocking(move || -> Result<(usize, usize)> {
+        let mut batch: Vec<u8> = Vec::with_capacity(4 * 1024 * 1024);
+        let result = stream_full_event_bytes(&db, &start_username, &mut |line| {
+            batch.extend_from_slice(line);
+            batch.extend_from_slice(b"\r\n");
+            if batch.len() >= 4 * 1024 * 1024 {
+                let chunk = std::mem::take(&mut batch);
+                if tx.blocking_send(chunk).is_err() {
+                    anyhow::bail!("Gephi sync cancelled");
+                }
+            }
+            Ok(())
+        });
+        let (users, edges) = result?;
+        if !batch.is_empty() {
+            let _ = tx.blocking_send(batch);
+        }
+        Ok((users, edges))
+    });
+
+    let mut send_result: Result<()> = Ok(());
+    while let Some(chunk) = rx.recv().await {
+        match post_payload(settings, chunk).await {
+            Ok(_) => {}
+            Err(e) => {
+                send_result = Err(e);
+                break;
+            }
+        }
+    }
+    drop(rx);
+    let produced = producer.await;
+    send_result?;
+    let (users, edges) = match produced {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return Err(e),
+        Err(e) => return Err(anyhow!("Gephi sync task error: {}", e)),
+    };
+    if users + edges == 0 {
         return Err(anyhow!("Database is empty - run a crawl first."));
     }
-    post_events(settings, &events).await?;
     Ok(format!(
         "Synced {} users & {} edges to Gephi ({}:{}/{}).",
         users, edges, settings.gephi_host, settings.gephi_port, settings.gephi_workspace

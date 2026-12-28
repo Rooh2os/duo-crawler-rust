@@ -311,7 +311,11 @@ impl AppState {
         if self.0.runtime.running.load(Ordering::SeqCst) || self.0.runtime.backfilling.load(Ordering::SeqCst) {
             return Err(anyhow!("Please stop the active crawl before running streak backfill."));
         }
-        let users = self.0.db.get_uninspected_users()?;
+        // The scan touches ~1M rows; keep it off the async runtime threads.
+        let db = self.0.db.clone();
+        let users = tokio::task::spawn_blocking(move || db.get_uninspected_users())
+            .await
+            .map_err(|e| anyhow!("Backfill scan task error: {}", e))??;
         if users.is_empty() {
             return Err(anyhow!("Every user in the database already has full profile & streak data!"));
         }

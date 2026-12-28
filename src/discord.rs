@@ -736,7 +736,7 @@ pub async fn handle_command(state: &AppState, raw: &str, author: &str, post_to_c
             if !settings.plugin_gephi {
                 return reply_embed(state, "⚠️ Gephi Plugin Disabled", "Enable the Gephi plugin in Settings -> Modular Plugins first.", 0xFF4B4B, vec![], post_to_channel).await;
             }
-            match crate::gephi::sync_entire_database(&settings, &state.0.db).await {
+            match crate::gephi::sync_entire_database(&settings, state.0.db.clone()).await {
                 Ok(msg) => reply_embed(state, "📤 Gephi Full DB Sync", &msg, 0x58CC02, vec![], post_to_channel).await,
                 Err(e) => reply_embed(state, "⚠️ Gephi Sync Failed", &e.to_string(), 0xFF4B4B, vec![], post_to_channel).await,
             }

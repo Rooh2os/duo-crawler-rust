@@ -7,6 +7,7 @@ mod discord;
 mod duolingo;
 mod export;
 mod gephi;
+mod json_util;
 mod model;
 mod state;
 

@@ -1,17 +1,19 @@
 use axum::{
+    body::Body,
     extract::{ConnectInfo, Path, Query, State},
     http::{header, HeaderMap, StatusCode},
-    response::{Html, IntoResponse},
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::io::{self, Write};
 use std::net::SocketAddr;
+use tokio::sync::mpsc;
 
 use crate::cluster::{self, lease_tasks, submit_results, LeaseRequest, SubmitRequest};
 use crate::config::Settings;
-use crate::export;
 use crate::model::ProfileResponse;
 use crate::state::{plugins_status_json, AppState};
 
@@ -511,6 +513,87 @@ async fn lookup_profile(State(state): State<AppState>, Path(username): Path<Stri
     Json(lookup_profile_value(&state, &username).await).into_response()
 }
 
+struct ChannelWriter {
+    tx: mpsc::Sender<Result<Vec<u8>, io::Error>>,
+    buf: Vec<u8>,
+    chunk_size: usize,
+}
+
+impl ChannelWriter {
+    fn new(tx: mpsc::Sender<Result<Vec<u8>, io::Error>>) -> Self {
+        Self { tx, buf: Vec::with_capacity(64 * 1024), chunk_size: 64 * 1024 }
+    }
+    fn send_buf(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let chunk = std::mem::take(&mut self.buf);
+        self.tx
+            .blocking_send(Ok(chunk))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "client disconnected"))
+    }
+    fn send_error(&mut self, err: io::Error) {
+        let _ = self.tx.blocking_send(Err(err));
+    }
+}
+
+impl Write for ChannelWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        if self.buf.len() >= self.chunk_size {
+            self.send_buf()?;
+        }
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.send_buf()
+    }
+}
+
+fn streaming_response<F>(
+    content_type: String,
+    filename: Option<String>,
+    cors: bool,
+    producer: F,
+) -> Response
+where
+    F: FnOnce(&mut ChannelWriter) -> anyhow::Result<()> + Send + 'static,
+{
+    let (tx, mut rx) = mpsc::channel::<Result<Vec<u8>, io::Error>>(8);
+    tokio::task::spawn_blocking(move || {
+        let mut writer = ChannelWriter::new(tx);
+        match producer(&mut writer) {
+            Ok(()) => {
+                let _ = writer.flush();
+            }
+            Err(e) => {
+                let msg = format!("{:#}", e);
+                tracing::warn!("Export stream aborted: {}", msg);
+                writer.send_error(io::Error::new(io::ErrorKind::Other, msg));
+            }
+        }
+    });
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        match rx.recv().await {
+            Some(Ok(chunk)) => Some((Ok::<_, io::Error>(axum::body::Bytes::from(chunk)), rx)),
+            Some(Err(e)) => Some((Err(e), rx)),
+            None => None,
+        }
+    });
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type);
+    if let Some(name) = filename {
+        builder = builder.header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}\"", name));
+    }
+    if cors {
+        builder = builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+    }
+    builder
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 async fn export_data(State(state): State<AppState>, Path(kind): Path<String>) -> impl IntoResponse {
     let settings = state.settings().await;
     if !settings.plugin_exports {
@@ -519,28 +602,38 @@ async fn export_data(State(state): State<AppState>, Path(kind): Path<String>) ->
         }))).into_response();
     }
     let db = state.0.db.clone();
-    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<(String, String, String)> {
-        match kind.as_str() {
-            "csv" => Ok((export::export_csv(&db)?, "text/csv; charset=utf-8".into(), "duolingo_edges.csv".into())),
-            "json" => Ok((export::export_json(&db)?, "application/json; charset=utf-8".into(), "duolingo_network.json".into())),
-            "graphml" => Ok((export::export_graphml(&db)?, "application/graphml+xml; charset=utf-8".into(), "duolingo_network.graphml".into())),
-            "gexf" => Ok((export::export_gexf(&db)?, "application/gexf+xml; charset=utf-8".into(), "duolingo_network.gexf".into())),
-            "html" => Ok((export::export_html_map(&db, 5000)?, "text/html; charset=utf-8".into(), "duolingo_map.html".into())),
-            _ => anyhow::bail!("unknown export type"),
-        }
-    }).await;
-
-    match result {
-        Ok(Ok((body, content_type, filename))) => (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, content_type),
-                (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}\"", filename)),
-            ],
-            body
-        ).into_response(),
-        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "message": e.to_string()}))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "message": e.to_string()}))).into_response(),
+    match kind.as_str() {
+        "csv" => streaming_response(
+            "text/csv; charset=utf-8".into(),
+            Some("duolingo_edges.csv".into()),
+            false,
+            move |w| crate::export::write_csv(&db, w),
+        ),
+        "json" => streaming_response(
+            "application/json; charset=utf-8".into(),
+            Some("duolingo_network.json".into()),
+            false,
+            move |w| crate::export::write_json(&db, w),
+        ),
+        "graphml" => streaming_response(
+            "application/graphml+xml; charset=utf-8".into(),
+            Some("duolingo_network.graphml".into()),
+            false,
+            move |w| crate::export::write_graphml(&db, w),
+        ),
+        "gexf" => streaming_response(
+            "application/gexf+xml; charset=utf-8".into(),
+            Some("duolingo_network.gexf".into()),
+            false,
+            move |w| crate::export::write_gexf(&db, w),
+        ),
+        "html" => streaming_response(
+            "text/html; charset=utf-8".into(),
+            Some("duolingo_map.html".into()),
+            false,
+            move |w| crate::export::write_html_map(&db, 5000, w),
+        ),
+        _ => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "message": "unknown export type"}))).into_response(),
     }
 }
 
@@ -561,19 +654,12 @@ async fn gephi_stream(State(state): State<AppState>) -> impl IntoResponse {
     }
     let db = state.0.db.clone();
     let start = settings.start_username.clone();
-    let body = match tokio::task::spawn_blocking(move || crate::gephi::stream_body(&db, &start)).await {
-        Ok(Ok(b)) => b,
-        Ok(Err(e)) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "message": e.to_string()}))).into_response(),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "message": e.to_string()}))).into_response(),
-    };
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "application/json; charset=utf-8".to_string()),
-            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".to_string()),
-        ],
-        body,
-    ).into_response()
+    streaming_response(
+        "application/json; charset=utf-8".into(),
+        None,
+        true,
+        move |w| crate::gephi::write_stream(&db, &start, w),
+    )
 }
 
 async fn gephi_test(State(state): State<AppState>) -> impl IntoResponse {
@@ -588,7 +674,7 @@ async fn gephi_test(State(state): State<AppState>) -> impl IntoResponse {
 async fn gephi_push(State(state): State<AppState>) -> impl IntoResponse {
     let settings = state.settings().await;
     if !settings.plugin_gephi { return gephi_disabled_response().into_response(); }
-    let res = crate::gephi::sync_entire_database(&settings, &state.0.db).await;
+    let res = crate::gephi::sync_entire_database(&settings, state.0.db.clone()).await;
     let (ok, msg) = match res { Ok(m) => (true, m), Err(e) => (false, e.to_string()) };
     state.log(if ok { "info" } else { "warn" }, format!("Gephi Full DB Sync: {}", msg)).await;
     Json(json!({"ok": ok, "message": msg})).into_response()

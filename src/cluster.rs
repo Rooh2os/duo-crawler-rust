@@ -77,6 +77,77 @@ fn now_unix() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
+// Sentinel owner used for primary-local in-flight profiles. Storing them in
+// the same map as worker leases makes claiming and exclusion atomic, while the
+// far-future expiry keeps them out of worker lease reclamation. They are
+// filtered out of worker telemetry/counters.
+const LOCAL_LEASE_NAME: &str = "\0primary-local";
+const LOCAL_LEASE_EXPIRY: u64 = u64::MAX;
+
+/// Number of profiles currently leased to cluster workers.
+pub fn lease_in_flight(state: &AppState) -> usize {
+    state
+        .0
+        .leases
+        .lock()
+        .iter()
+        .filter(|(_, (owner, _))| owner != LOCAL_LEASE_NAME)
+        .count()
+}
+
+/// Whether a lowercase username is currently leased to a worker or claimed by
+/// a primary-local in-flight task.
+pub fn is_leased(state: &AppState, username_lower: &str) -> bool {
+    state.0.leases.lock().contains_key(username_lower)
+}
+
+/// Atomically claim a lowercase username for primary-local processing. Returns
+/// false if a worker lease or another local claim already owns it.
+pub fn reserve_local_lease(state: &AppState, username_lower: &str) -> bool {
+    let mut leases = state.0.leases.lock();
+    if leases.contains_key(username_lower) {
+        return false;
+    }
+    leases.insert(
+        username_lower.to_string(),
+        (LOCAL_LEASE_NAME.to_string(), LOCAL_LEASE_EXPIRY),
+    );
+    true
+}
+
+/// Release a primary-local claim (leaves worker leases untouched).
+pub fn release_local_lease(state: &AppState, username_lower: &str) {
+    let mut leases = state.0.leases.lock();
+    if matches!(leases.get(username_lower), Some((owner, _)) if owner == LOCAL_LEASE_NAME) {
+        leases.remove(username_lower);
+    }
+}
+
+fn release_worker_lease(
+    leases: &mut std::collections::HashMap<String, (String, u64)>,
+    username_lower: &str,
+) {
+    if matches!(leases.get(username_lower), Some((owner, _)) if owner != LOCAL_LEASE_NAME) {
+        leases.remove(username_lower);
+    }
+}
+
+/// Drop expired leases and return how many were reclaimed. Reclaimed tasks
+/// remain in the persisted frontier and can be leased or crawled again.
+pub fn reclaim_expired_leases(state: &AppState) -> usize {
+    let now = now_unix();
+    let mut leases = state.0.leases.lock();
+    let expired: Vec<String> = leases
+        .iter()
+        .filter(|(_, (_, exp))| *exp <= now)
+        .map(|(u, _)| u.clone())
+        .collect();
+    for low in &expired {
+        leases.remove(low);
+    }
+    expired.len()
+}
+
 fn check_secret(settings_secret: &str, provided: &Option<String>) -> Result<()> {
     if settings_secret.is_empty() { return Ok(()); }
     let Some(p) = provided else { return Err(anyhow!("Missing cluster shared secret")); };
@@ -168,7 +239,6 @@ pub async fn lease_tasks(state: &AppState, req: LeaseRequest, worker_ip: String)
     }
 
     let mut tasks: Vec<LeaseTask> = Vec::new();
-    let mut transactions: Vec<(String, u32, Option<String>)> = Vec::new();
 
     // Profile limit check (shared with primary local crawl).
     let crawled_total = state.0.runtime.crawled_this_run.load(Ordering::Relaxed) as u64;
@@ -178,20 +248,25 @@ pub async fn lease_tasks(state: &AppState, req: LeaseRequest, worker_ip: String)
     } else { true };
 
     if limit_allows {
-        let leases = state.0.leases.lock();
-        // 1) Checkpoint queue first (paused/resumed crawls, discovered frontier)
-        if let Ok(Some((_start, _visited, queue, _cc))) = state.0.db.load_checkpoint() {
-            for (username, depth) in queue.iter() {
-                if tasks.len() >= want { break; }
-                let k = username.to_lowercase();
-                if leases.contains_key(&k) { continue; }
-                if let Some(max_depth) = settings.max_depth {
-                    if *depth > max_depth { continue; }
+        // 1) Normalized frontier first (paused/resumed crawls, discovered frontier).
+        // Reading a bounded slice avoids parsing the huge legacy JSON queue on
+        // every worker lease request.
+        if state.0.db.ensure_checkpoint_normalized().is_ok() {
+            let leased: HashSet<String> = state.0.leases.lock().keys().cloned().collect();
+            if let Ok(candidates) = state.0.db.frontier_lease_candidates_filtered(
+                &leased,
+                settings.max_depth,
+                settings.skip_scanned,
+                want,
+            ) {
+                for entry in candidates {
+                    if tasks.len() >= want { break; }
+                    let uid = entry
+                        .user_id_hint
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| state.0.db.get_known_user_id(&entry.username).ok().flatten());
+                    tasks.push(LeaseTask { username: entry.username, depth: entry.depth, user_id_hint: uid });
                 }
-                if settings.skip_scanned && state.0.db.is_crawled(username).unwrap_or(false) { continue; }
-                let uid = state.0.db.get_known_user_id(username).ok().flatten();
-                transactions.push((username.clone(), *depth, uid.clone()));
-                tasks.push(LeaseTask { username: username.clone(), depth: *depth, user_id_hint: uid });
             }
         }
         // 2) Fallback: uncrawled frontier users already discovered in DB
@@ -200,22 +275,28 @@ pub async fn lease_tasks(state: &AppState, req: LeaseRequest, worker_ip: String)
             for username in uncrawled {
                 if tasks.len() >= want { break; }
                 let k = username.to_lowercase();
-                if leases.contains_key(&k) { continue; }
+                if state.0.leases.lock().contains_key(&k) { continue; }
                 if tasks.iter().any(|t| t.username.eq_ignore_ascii_case(&username)) { continue; }
                 let depth = 0;
                 let uid = state.0.db.get_known_user_id(&username).ok().flatten();
-                transactions.push((username.clone(), depth, uid.clone()));
                 tasks.push(LeaseTask { username, depth, user_id_hint: uid });
             }
         }
     }
 
-    // Register leases
+    // Register granted leases atomically, skipping any profile claimed by the
+    // primary (or another worker) since candidate selection.
     {
         let mut leases = state.0.leases.lock();
-        for t in &tasks {
-            leases.insert(t.username.to_lowercase(), (worker_name.clone(), now + ttl));
-        }
+        tasks.retain(|t| {
+            let low = t.username.to_lowercase();
+            if leases.contains_key(&low) {
+                false
+            } else {
+                leases.insert(low, (worker_name.clone(), now + ttl));
+                true
+            }
+        });
     }
     {
         let mut workers = state.0.workers.lock();
@@ -266,41 +347,40 @@ pub async fn submit_results(state: &AppState, req: SubmitRequest, worker_ip: Str
         state.0.runtime.crawled_this_run.fetch_add(accepted as u64, Ordering::Relaxed);
     }
 
-    // Update the shared checkpoint queue with newly discovered neighbors so
-    // workers can lease the next BFS frontier instead of stopping at depth 0.
-    let existing = state.0.db.load_checkpoint()?;
-    if existing.is_some() || accepted > 0 {
-        let (start, visited_vec, mut queue, mut crawled_count) = match existing {
-            Some(v) => v,
-            None => {
-                let first = req.results.iter().find(|r| r.profile.is_some()).map(|r| r.username.clone())
-                    .unwrap_or_else(|| settings.start_username.clone());
-                let start = if settings.start_username.trim().is_empty() { first } else { settings.start_username.clone() };
-                (start, Vec::new(), Vec::new(), 0u64)
-            }
-        };
-        let mut visited: HashSet<String> = visited_vec.into_iter().map(|u| u.to_lowercase()).collect();
-        let finished_lower: HashSet<String> = req.results.iter()
-            .filter(|r| r.profile.is_some() || r.error.as_deref() == Some("not found"))
-            .map(|r| r.username.to_lowercase())
-            .collect();
-        // Also remove leased task username if profile username differs.
-        let mut remove_set = finished_lower.clone();
+    // Update the normalized checkpoint frontier with newly discovered
+    // neighbors and completion/visited state. This is an incremental SQLite
+    // transaction instead of loading+rewriting the whole JSON queue.
+    let has_checkpoint = state.0.db.get_checkpoint().map(|c| c.exists).unwrap_or(false);
+    if has_checkpoint || accepted > 0 {
+        let first = req.results.iter().find(|r| r.profile.is_some()).map(|r| r.username.clone())
+            .unwrap_or_else(|| settings.start_username.clone());
+        let start_fallback = if settings.start_username.trim().is_empty() { first } else { settings.start_username.clone() };
+
+        let mut remove_set: HashSet<String> = HashSet::new();
+        let mut visited_add: Vec<String> = Vec::new();
+        let mut visited_seen: HashSet<String> = HashSet::new();
         for r in &req.results {
+            let low = r.username.to_lowercase();
+            if r.profile.is_some() || r.error.as_deref() == Some("not found") {
+                remove_set.insert(low.clone());
+            }
+            if visited_seen.insert(low.clone()) {
+                visited_add.push(low);
+            }
             if let Some(p) = &r.profile {
-                remove_set.insert(p.username.to_lowercase());
+                let pl = p.username.to_lowercase();
+                remove_set.insert(pl.clone());
+                if visited_seen.insert(pl.clone()) {
+                    visited_add.push(pl);
+                }
             }
         }
-        queue.retain(|(u, _)| !remove_set.contains(&u.to_lowercase()));
-        let mut in_queue: HashSet<String> = queue.iter().map(|(u, _)| u.to_lowercase()).collect();
-
         let include_followers = settings.crawl_direction == "both" || settings.crawl_direction == "followers";
         let include_following = settings.crawl_direction == "both" || settings.crawl_direction == "following";
+        let mut new_entries: Vec<(String, u32, Option<String>)> = Vec::new();
+        let mut new_seen: HashSet<String> = HashSet::new();
         for r in &req.results {
-            let lower = r.username.to_lowercase();
-            visited.insert(lower.clone());
-            let Some(profile) = &r.profile else { continue };
-            visited.insert(profile.username.to_lowercase());
+            let Some(_profile) = &r.profile else { continue };
             if r.error.is_some() { continue; }
             if let Some(max_depth) = settings.max_depth {
                 if r.depth >= max_depth { continue; }
@@ -309,25 +389,33 @@ pub async fn submit_results(state: &AppState, req: SubmitRequest, worker_ip: Str
             let mut push_list = |list: &[Friend]| {
                 for f in list {
                     let k = f.username.to_lowercase();
-                    if visited.contains(&k) || !in_queue.insert(k.clone()) { continue; }
-                    queue.push((f.username.clone(), next_depth));
+                    if visited_seen.contains(&k) || !new_seen.insert(k) { continue; }
+                    new_entries.push((f.username.clone(), next_depth, f.user_id.clone()));
                 }
             };
             if include_followers { push_list(&r.followers); }
             if include_following { push_list(&r.following); }
         }
-        crawled_count += accepted as u64;
-        let visited_out: Vec<String> = visited.into_iter().collect();
-        state.0.db.save_checkpoint(&start, &visited_out, &queue, crawled_count)?;
-        state.0.runtime.queue_size.store(queue.len() as u64, Ordering::Relaxed);
+        let remove_vec: Vec<String> = remove_set.into_iter().collect();
+        let stats = state.0.db.apply_worker_submit(
+            &start_fallback,
+            &remove_vec,
+            &visited_add,
+            &new_entries,
+            accepted as u64,
+        )?;
+        state.0.runtime.queue_size.store(stats.queue_count as u64, Ordering::Relaxed);
     }
 
-    // Remove leases (both requested/canonical profile names).
+    // Remove leases (both requested/canonical profile names). Never remove a
+    // primary-local claim via a worker submission.
     {
         let mut leases = state.0.leases.lock();
-        for k in to_unlease { leases.remove(&k); }
+        for k in &to_unlease { release_worker_lease(&mut leases, k); }
         for r in &req.results {
-            if let Some(p) = &r.profile { leases.remove(&p.username.to_lowercase()); }
+            if let Some(p) = &r.profile {
+                release_worker_lease(&mut leases, &p.username.to_lowercase());
+            }
         }
     }
     // Update worker stats/rates.
@@ -397,7 +485,12 @@ pub async fn cluster_telemetry(state: &AppState) -> Value {
 
     let leases = state.0.leases.lock().clone();
     let mut in_flight_by_worker: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut worker_lease_count = 0usize;
     for (_u, (wname, _exp)) in &leases {
+        if wname == LOCAL_LEASE_NAME {
+            continue;
+        }
+        worker_lease_count += 1;
         *in_flight_by_worker.entry(wname.clone()).or_insert(0) += 1;
     }
     let workers_snapshot = state.workers_snapshot();
@@ -436,7 +529,7 @@ pub async fn cluster_telemetry(state: &AppState) -> Value {
         "enabled": true,
         "mode": mode,
         "node_name": node_name,
-        "leased_in_flight": leases.len(),
+        "leased_in_flight": worker_lease_count,
         "primary_crawled": primary_crawled,
         "primary_rate_per_min": primary_rate.round(),
         "total_rate_per_min": total_rate.round(),
