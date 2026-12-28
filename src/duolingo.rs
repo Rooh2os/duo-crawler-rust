@@ -23,6 +23,9 @@ impl DuolingoClient {
             let v = HeaderValue::from_str(&format!("Bearer {}", clean))
                 .map_err(|_| anyhow!("Invalid JWT token header value"))?;
             headers.insert(AUTHORIZATION, v);
+            if let Ok(cookie) = HeaderValue::from_str(&format!("jwt_token={}", clean)) {
+                headers.insert(reqwest::header::COOKIE, cookie);
+            }
         }
         let http = reqwest::Client::builder()
             .default_headers(headers)
@@ -42,8 +45,9 @@ impl DuolingoClient {
     }
 
     pub async fn fetch_profile(&self, username: &str, user_id_hint: Option<&str>) -> Result<Option<Profile>> {
+        // Do not pass a restrictive `fields=` list: Duolingo returns empty results for some field combos.
         let url = format!(
-            "https://www.duolingo.com/2017-06-30/users?username={}&fields=id,username,name,bio,totalXp,streak,learningLanguage,hasPlus,hasSuper,picture,courses,creationDate,fromLanguage,streakData",
+            "https://www.duolingo.com/2017-06-30/users?username={}",
             urlencoding::encode(username)
         );
         let resp = self.http.get(&url).send().await?;
@@ -97,48 +101,77 @@ impl DuolingoClient {
         // The v2 social endpoints are paginated in some cases; we fetch a generous page
         // and also follow nextCursor if present.
         let kind = if followers { "followers" } else { "following" };
-        let mut out: Vec<Friend> = Vec::new();
-        let mut page: Option<String> = None;
-        for _ in 0..20 {
-            // safety cap
-            let mut url = format!(
-                "https://www.duolingo.com/2017-06-30/users/{}/{}?pageSize=500",
-                user_id, kind
-            );
-            if let Some(p) = &page {
-                url.push_str("&page=");
-                url.push_str(&urlencoding::encode(p));
-            }
-            let resp = self.http.get(&url).send().await?;
-            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                return Err(anyhow!("rate_limited:429"));
-            }
-            if resp.status() == reqwest::StatusCode::UNAUTHORIZED || resp.status() == reqwest::StatusCode::FORBIDDEN {
-                // No auth / private: return what we have (possibly empty)
-                return Ok(out);
-            }
-            if !resp.status().is_success() {
-                return Ok(out);
-            }
-            let body: Value = resp.json().await?;
-            let (items, next) = extract_social_page(&body, kind);
-            for it in items {
-                if let Some(f) = parse_friend(&it) {
-                    out.push(f);
+        let candidate_urls = vec![
+            format!("https://www.duolingo.com/2023-05-23/friends/users/{}/{}?pageSize=500", user_id, kind),
+            format!("https://www.duolingo.com/2017-06-30/friends/users/{}/{}?pageSize=500&viewerId={}", user_id, kind, user_id),
+            format!("https://www.duolingo.com/2017-06-30/users/{}/{}?pageSize=500", user_id, kind),
+        ];
+        let mut last_status: Option<u16> = None;
+        let mut auth_rejected = false;
+
+        for base in candidate_urls {
+            let mut out: Vec<Friend> = Vec::new();
+            let mut page: Option<String> = None;
+            let mut ok_any = false;
+            for _ in 0..20 {
+                let mut url = base.clone();
+                if let Some(p) = &page {
+                    if p.starts_with("http") {
+                        url = p.clone();
+                    } else if url.contains('?') {
+                        url.push_str(&format!("&page={}", urlencoding::encode(p)));
+                    } else {
+                        url.push_str(&format!("?page={}", urlencoding::encode(p)));
+                    }
+                }
+                let resp = match self.http.get(&url).send().await {
+                    Ok(r) => r,
+                    Err(_) => break,
+                };
+                last_status = Some(resp.status().as_u16());
+                if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    return Err(anyhow!("rate_limited:429"));
+                }
+                if resp.status() == reqwest::StatusCode::UNAUTHORIZED || resp.status() == reqwest::StatusCode::FORBIDDEN {
+                    auth_rejected = true;
+                    break;
+                }
+                if !resp.status().is_success() {
+                    break;
+                }
+                let body: Value = match resp.json().await {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                ok_any = true;
+                let (items, next) = extract_social_page(&body, kind);
+                for it in items {
+                    if let Some(f) = parse_friend(&it) {
+                        out.push(f);
+                    }
+                }
+                match next {
+                    Some(n) if !n.is_empty() => page = Some(n),
+                    _ => break,
                 }
             }
-            match next {
-                Some(n) if !n.is_empty() => page = Some(n),
-                _ => break,
+            if !out.is_empty() {
+                let mut seen = std::collections::HashSet::new();
+                out.retain(|f| seen.insert(f.username.to_lowercase()));
+                return Ok(out);
             }
-            if out.is_empty() {
-                break;
+            if ok_any && !auth_rejected {
+                // This endpoint shape responded OK but returned no users; try next endpoint shape.
+                continue;
             }
         }
-        // de-dupe by lowercase username
-        let mut seen = std::collections::HashSet::new();
-        out.retain(|f| seen.insert(f.username.to_lowercase()));
-        Ok(out)
+
+        if auth_rejected {
+            anyhow::bail!("social_auth_rejected:{}:http{}", kind, last_status.unwrap_or(0));
+        }
+        // no data found from any endpoint; could genuinely be empty
+        let _ = last_status;
+        Ok(vec![])
     }
 }
 

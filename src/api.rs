@@ -119,13 +119,17 @@ async fn lookup_profile(State(state): State<AppState>, Path(username): Path<Stri
     match client.fetch_profile(&username, None).await {
         Ok(Some(p)) => {
             let uid = p.user_id.clone().unwrap_or_default();
-            let (followers, following) = if !uid.is_empty() {
+            let (followers, following, social_error) = if !uid.is_empty() {
                 let (fo, fi) = tokio::join!(client.fetch_followers(&uid), client.fetch_following(&uid));
-                (fo.unwrap_or_default(), fi.unwrap_or_default())
-            } else { (vec![], vec![]) };
+                let mut errs = Vec::new();
+                let followers = match fo { Ok(v) => v, Err(e) => { errs.push(e.to_string()); vec![] } };
+                let following = match fi { Ok(v) => v, Err(e) => { errs.push(e.to_string()); vec![] } };
+                let social_error = if errs.is_empty() { None } else { Some(errs.join("; ")) };
+                (followers, following, social_error)
+            } else { (vec![], vec![], None) };
             // cache into db (non-crawled upsert)
             let _ = state.0.db.save_crawl_result(&p, &followers, &following, 0);
-            Json(json!({"ok":true, "profile": ProfileResponse{found:true, profile:Some(p), followers, following, error:None}})).into_response()
+            Json(json!({"ok":true, "profile": ProfileResponse{found:true, profile:Some(p), followers, following, error:social_error}})).into_response()
         }
         Ok(None) => {
             // try DB

@@ -146,6 +146,9 @@ pub async fn run_crawl(state: AppState, resume: bool) -> Result<()> {
                     if let Err(e) = state.0.db.save_crawl_result(&profile, &outcome.followers, &outcome.following, outcome.depth) {
                         state.log("error", format!("DB save error for @{}: {}", profile.username, e)).await;
                     }
+                    if let Some(err) = &outcome.error {
+                        state.log("warn", format!("@{} social fetch issue: {}", profile.username, err)).await;
+                    }
                     // enqueue neighbors
                     let f_names: Vec<String> = outcome.followers.iter().map(|f| f.username.clone()).collect();
                     let g_names: Vec<String> = outcome.following.iter().map(|f| f.username.clone()).collect();
@@ -249,6 +252,7 @@ async fn crawl_one(state: AppState, client: DuolingoClient, item: QueueItem, dir
 
     let mut followers: Vec<Friend> = Vec::new();
     let mut following: Vec<Friend> = Vec::new();
+    let mut social_error: Option<String> = None;
     let uid = profile.user_id.clone().unwrap_or_default();
     if !uid.is_empty() {
         let want_followers = direction == "both" || direction == "followers";
@@ -258,19 +262,15 @@ async fn crawl_one(state: AppState, client: DuolingoClient, item: QueueItem, dir
             async { if want_followers { client.fetch_followers(&uid).await } else { Ok(vec![]) } },
             async { if want_following { client.fetch_following(&uid).await } else { Ok(vec![]) } },
         );
-        match fo {
-            Ok(v) => followers = v,
-            Err(e) => state.log("warn", format!("@{} followers fetch failed: {}", profile.username, e)).await,
-        }
-        match fi {
-            Ok(v) => following = v,
-            Err(e) => state.log("warn", format!("@{} following fetch failed: {}", profile.username, e)).await,
-        }
+        let mut errs = Vec::new();
+        match fo { Ok(v) => followers = v, Err(e) => errs.push(format!("followers: {}", e)) }
+        match fi { Ok(v) => following = v, Err(e) => errs.push(format!("following: {}", e)) }
+        if !errs.is_empty() { social_error = Some(errs.join("; ")); }
     } else {
         state.log("warn", format!("@{} has no user_id; skipping social lists", profile.username)).await;
     }
 
-    Ok(CrawlOutcome { username: profile.username.clone(), depth: item.depth, user_id: profile.user_id.clone(), profile: Some(profile), followers, following, error: None, rate_limited: false, attempt })
+    Ok(CrawlOutcome { username: profile.username.clone(), depth: item.depth, user_id: profile.user_id.clone(), profile: Some(profile), followers, following, error: social_error, rate_limited: false, attempt })
 }
 
 fn next_item(queue: &mut VecDeque<QueueItem>, queued: &mut HashSet<String>, order: &str) -> Option<QueueItem> {
