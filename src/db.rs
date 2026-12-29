@@ -9,6 +9,76 @@ use crate::model::{CheckpointInfo, DbStats, Friend, Profile};
 
 const READ_POOL_MAX: usize = 4;
 
+/// Smaller SQLite pages reduce write amplification for random B-tree inserts:
+/// every dirty leaf page rewritten into the WAL and checkpointed to the main
+/// database costs the whole page. 1 KiB pages cut that cost 4x compared with
+/// the SQLite 4 KiB default. `users` is deliberately a rowid table rather
+/// than WITHOUT ROWID: at 1 KiB, WITHOUT ROWID stores rows as index entries
+/// with a ~220 B local-payload limit, so the ~400 B user rows (mostly picture
+/// URLs) each spill to an overflow page and double database size and writes.
+/// A rowid table keeps rows inline (its tiny username index stays cached) and
+/// still looks users up case-insensitively through the NOCASE primary key.
+const TARGET_PAGE_SIZE: i64 = 1024;
+
+const CREATE_TABLES_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS users (
+    username TEXT PRIMARY KEY COLLATE NOCASE,
+    user_id TEXT,
+    display_name TEXT,
+    bio TEXT,
+    total_xp INTEGER DEFAULT 0,
+    streak INTEGER DEFAULT 0,
+    learning_language TEXT,
+    has_plus INTEGER DEFAULT 0,
+    picture TEXT,
+    raw_json TEXT,
+    crawled INTEGER DEFAULT 0,
+    discovered_depth INTEGER,
+    updated_at TEXT DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS follows (
+    follower TEXT NOT NULL COLLATE NOCASE,
+    following TEXT NOT NULL COLLATE NOCASE,
+    PRIMARY KEY (follower, following)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS crawl_checkpoint (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    start_username TEXT NOT NULL,
+    visited_json TEXT NOT NULL,
+    queue_json TEXT NOT NULL,
+    crawled_count INTEGER NOT NULL DEFAULT 0,
+    visited_count INTEGER,
+    queue_count INTEGER,
+    updated_at TEXT DEFAULT (datetime('now')),
+    format_version INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS crawl_frontier (
+    seq INTEGER PRIMARY KEY,
+    username_lower TEXT NOT NULL,
+    username TEXT NOT NULL,
+    depth INTEGER NOT NULL,
+    user_id_hint TEXT,
+    retries INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS crawl_visited (
+    username_lower TEXT PRIMARY KEY
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS db_meta (
+    key TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+);
+"#;
+
+const CREATE_INDEXES_SQL: &str = r#"
+-- Tiny partial index covering the crawled set; avoids indexing the
+-- million-plus uncrawled stubs in the users table.
+CREATE INDEX IF NOT EXISTS idx_users_crawled ON users(username) WHERE crawled=1;
+-- The clustered primary key (follower, following) uses NOCASE columns, so
+-- follower lookups need no extra index; only reverse lookups need one.
+CREATE INDEX IF NOT EXISTS idx_follows_following_nocase ON follows(following);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_frontier_username ON crawl_frontier(username_lower);
+"#;
+
 /// A queued frontier item persisted in `crawl_frontier`.
 #[derive(Debug, Clone)]
 pub struct FrontierEntry {
@@ -214,7 +284,7 @@ fn migrate_frontier_and_visited(conn: &mut Connection) -> Result<()> {
             DROP TABLE IF EXISTS crawl_frontier_new;
             CREATE TABLE crawl_frontier_new (
                 seq INTEGER PRIMARY KEY,
-                username_lower TEXT NOT NULL UNIQUE,
+                username_lower TEXT NOT NULL,
                 username TEXT NOT NULL,
                 depth INTEGER NOT NULL,
                 user_id_hint TEXT,
@@ -246,6 +316,7 @@ fn migrate_frontier_and_visited(conn: &mut Connection) -> Result<()> {
             r#"
             DROP TABLE crawl_frontier;
             ALTER TABLE crawl_frontier_new RENAME TO crawl_frontier;
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_frontier_username ON crawl_frontier(username_lower);
             "#,
         )?;
     }
@@ -264,6 +335,320 @@ fn migrate_frontier_and_visited(conn: &mut Connection) -> Result<()> {
         )?;
     }
     tx.commit()?;
+    Ok(())
+}
+
+fn users_needs_nocase_migration(conn: &Connection) -> Result<bool> {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='users'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(match sql {
+        Some(s) => {
+            let upper = s.to_ascii_uppercase();
+            upper.contains("WITHOUT ROWID") || !upper.contains("COLLATE NOCASE")
+        }
+        None => false,
+    })
+}
+
+fn migrate_users_nocase(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        r#"
+        DROP TRIGGER IF EXISTS trg_users_ins;
+        DROP TRIGGER IF EXISTS trg_users_del;
+        DROP TRIGGER IF EXISTS trg_users_crawled;
+        DROP TABLE IF EXISTS users_new;
+        CREATE TABLE users_new (
+            username TEXT PRIMARY KEY COLLATE NOCASE,
+            user_id TEXT,
+            display_name TEXT,
+            bio TEXT,
+            total_xp INTEGER DEFAULT 0,
+            streak INTEGER DEFAULT 0,
+            learning_language TEXT,
+            has_plus INTEGER DEFAULT 0,
+            picture TEXT,
+            raw_json TEXT,
+            crawled INTEGER DEFAULT 0,
+            discovered_depth INTEGER,
+            updated_at TEXT DEFAULT (datetime('now'))
+        );
+        INSERT INTO users_new
+            (username, user_id, display_name, bio, total_xp, streak, learning_language,
+             has_plus, picture, raw_json, crawled, discovered_depth, updated_at)
+        SELECT username, user_id, display_name, bio, total_xp, streak, learning_language,
+               has_plus, picture, raw_json, crawled, discovered_depth, updated_at
+        FROM (
+            SELECT username, user_id, display_name, bio, total_xp, streak, learning_language,
+                   has_plus, picture, raw_json, crawled, discovered_depth, updated_at,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY username COLLATE NOCASE
+                       ORDER BY COALESCE(crawled,0) DESC,
+                                (raw_json IS NOT NULL AND raw_json != '') DESC,
+                                COALESCE(total_xp,0) DESC,
+                                COALESCE(updated_at,'') DESC,
+                                username ASC
+                   ) AS rn
+            FROM users
+        )
+        WHERE rn = 1
+        ORDER BY username COLLATE NOCASE;
+        DROP TABLE users;
+        ALTER TABLE users_new RENAME TO users;
+        "#,
+    )?;
+    // Triggers are dropped while the table is rebuilt, so refresh the cached
+    // counters explicitly. Legacy databases can contain case-variant
+    // duplicate usernames; the dedupe above collapses them.
+    if table_exists(&tx, "main", "db_meta")? {
+        tx.execute_batch(
+            r#"
+            UPDATE db_meta SET value = (SELECT COUNT(*) FROM users) WHERE key = 'users';
+            UPDATE db_meta SET value = (SELECT COUNT(*) FROM users WHERE crawled = 1) WHERE key = 'crawled';
+            "#,
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn database_needs_rebuild(path: &Path) -> Result<bool> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .with_context(|| format!("inspecting sqlite db {}", path.display()))?;
+    conn.execute_batch("PRAGMA busy_timeout=5000;")?;
+    let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+    if page_size != TARGET_PAGE_SIZE {
+        return Ok(true);
+    }
+    // Also rebuild when users still uses the legacy BINARY primary key or a
+    // WITHOUT ROWID layout that bloats at 1 KiB pages; the compacted schema
+    // deduplicates case-variant usernames and writes rows inline.
+    Ok(users_needs_nocase_migration(&conn)?)
+}
+
+fn table_exists(conn: &Connection, schema: &str, table: &str) -> Result<bool> {
+    let sql = format!("SELECT 1 FROM {}.sqlite_master WHERE type='table' AND name=?1", schema);
+    Ok(conn.query_row(&sql, params![table], |_| Ok(())).optional()?.is_some())
+}
+
+fn table_has_column(conn: &Connection, schema: &str, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA {}.table_info({})", schema, table))?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let name: String = r.get(1)?;
+        if name.eq_ignore_ascii_case(column) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn col_expr(has: bool, name: &str, fallback: &str) -> String {
+    if has { name.to_string() } else { fallback.to_string() }
+}
+
+/// Rebuild the database with a compact 1 KiB page size and the current
+/// schema. Tables and indexes are written in sorted key order, which packs
+/// them tightly and avoids paying random B-tree writes for millions of rows.
+/// The original file is left untouched until the new copy is complete and
+/// fsynced, then atomically replaced.
+fn compact_database(path: &Path) -> Result<()> {
+    let tmp = PathBuf::from(format!("{}.compact.tmp", path.to_string_lossy()));
+    let _ = std::fs::remove_file(&tmp);
+    let tmp_str = tmp.to_string_lossy().to_string();
+    let source_str = path.to_string_lossy().to_string();
+    let build = (|| -> Result<()> {
+        let dst = Connection::open(&tmp)
+            .with_context(|| format!("creating compacted sqlite db {}", tmp.display()))?;
+        dst.execute_batch(&format!(
+            "PRAGMA page_size={}; PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
+             PRAGMA temp_store=MEMORY; PRAGMA cache_size=-262144; PRAGMA mmap_size=0;",
+            TARGET_PAGE_SIZE
+        ))?;
+        dst.execute_batch(CREATE_TABLES_SQL)?;
+        dst.execute("ATTACH DATABASE ?1 AS src", params![source_str])?;
+
+        let has_users = table_exists(&dst, "src", "users")?;
+        let has_follows = table_exists(&dst, "src", "follows")?;
+        let has_frontier = table_exists(&dst, "src", "crawl_frontier")?;
+        let has_visited = table_exists(&dst, "src", "crawl_visited")?;
+        let has_checkpoint = table_exists(&dst, "src", "crawl_checkpoint")?;
+        let has_meta = table_exists(&dst, "src", "db_meta")?;
+
+        let src_version: i64 = dst
+            .query_row("PRAGMA src.user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+
+        let user_select = if has_users {
+            let has = |c: &str| table_has_column(&dst, "src", "users", c).unwrap_or(false);
+            let crawled_expr = if has("crawled") {
+                "COALESCE(crawled,0)".to_string()
+            } else if has("is_crawled") {
+                "COALESCE(is_crawled,0)".to_string()
+            } else {
+                "0".to_string()
+            };
+            let depth_expr = if has("discovered_depth") {
+                "discovered_depth".to_string()
+            } else if has("depth") {
+                "depth".to_string()
+            } else {
+                "NULL".to_string()
+            };
+            let select = format!(
+                "SELECT username, user_id, display_name, bio, total_xp, streak, learning_language,
+                        has_plus, picture, raw_json, crawled, discovered_depth, updated_at
+                 FROM (
+                    SELECT username, user_id, display_name, bio, total_xp, streak, learning_language,
+                           has_plus, picture, raw_json, crawled, discovered_depth, updated_at,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY username COLLATE NOCASE
+                               ORDER BY crawled DESC,
+                                        (raw_json IS NOT NULL AND raw_json != '') DESC,
+                                        total_xp DESC,
+                                        COALESCE(updated_at,'') DESC,
+                                        username ASC
+                           ) AS rn
+                    FROM (
+                        SELECT {} AS username, {} AS user_id, {} AS display_name,
+                               {} AS bio, {} AS total_xp, {} AS streak,
+                               {} AS learning_language, {} AS has_plus,
+                               {} AS picture, {} AS raw_json, {} AS crawled,
+                               {} AS discovered_depth, {} AS updated_at
+                        FROM src.users
+                    )
+                 )
+                 WHERE rn = 1
+                 ORDER BY username COLLATE NOCASE",
+                col_expr(has("username"), "username", "''"),
+                col_expr(has("user_id"), "user_id", "NULL"),
+                col_expr(has("display_name"), "display_name", "NULL"),
+                col_expr(has("bio"), "bio", "NULL"),
+                col_expr(has("total_xp"), "COALESCE(total_xp,0)", "0"),
+                col_expr(has("streak"), "COALESCE(streak,0)", "0"),
+                col_expr(has("learning_language"), "learning_language", "NULL"),
+                col_expr(has("has_plus"), "COALESCE(has_plus,0)", "0"),
+                col_expr(has("picture"), "picture", "NULL"),
+                col_expr(has("raw_json"), "raw_json", "NULL"),
+                crawled_expr.clone(),
+                depth_expr,
+                col_expr(has("updated_at"), "updated_at", "datetime('now')"),
+            );
+            Some(select)
+        } else {
+            None
+        };
+        dst.execute_batch("BEGIN IMMEDIATE")?;
+
+        let mut inserted_users = 0i64;
+        if let Some(select) = user_select {
+            inserted_users = dst.execute(
+                &format!(
+                    "INSERT INTO users (username, user_id, display_name, bio, total_xp, streak,
+                        learning_language, has_plus, picture, raw_json, crawled, discovered_depth, updated_at)
+                     {}",
+                    select
+                ),
+                [],
+            )? as i64;
+        }
+        let crawled_count: i64 = if has_users {
+            dst.query_row("SELECT COUNT(*) FROM users WHERE crawled = 1", [], |r| r.get(0))?
+        } else {
+            0
+        };
+
+        let mut inserted_edges = 0i64;
+        if has_follows {
+            // Order by the target primary key so the clustered table is
+            // bulk-loaded in key order (~full pages) instead of random B-tree
+            // splits (~50-60% page fill, nearly doubling database size).
+            inserted_edges = dst.execute(
+                "INSERT OR IGNORE INTO follows (follower, following)
+                 SELECT follower, following FROM src.follows
+                 ORDER BY follower COLLATE NOCASE, following COLLATE NOCASE",
+                [],
+            )? as i64;
+        }
+
+        if has_frontier {
+            dst.execute(
+                "INSERT INTO crawl_frontier (seq, username_lower, username, depth, user_id_hint, retries)
+                 SELECT seq, username_lower, username, depth, user_id_hint, retries
+                 FROM src.crawl_frontier ORDER BY seq ASC",
+                [],
+            )?;
+        }
+        if has_visited {
+            dst.execute(
+                "INSERT OR IGNORE INTO crawl_visited (username_lower)
+                 SELECT username_lower FROM src.crawl_visited
+                 ORDER BY username_lower",
+                [],
+            )?;
+        }
+        if has_checkpoint {
+            let has = |c: &str| table_has_column(&dst, "src", "crawl_checkpoint", c).unwrap_or(false);
+            let select = format!(
+                "SELECT {}, {}, {}, {}, {}, {}, {}, {}, {} FROM src.crawl_checkpoint",
+                col_expr(has("id"), "id", "1"),
+                col_expr(has("start_username"), "COALESCE(start_username,'')", "''"),
+                col_expr(has("visited_json"), "COALESCE(visited_json,'')", "''"),
+                col_expr(has("queue_json"), "COALESCE(queue_json,'')", "''"),
+                col_expr(has("crawled_count"), "COALESCE(crawled_count,0)", "0"),
+                col_expr(has("visited_count"), "visited_count", "NULL"),
+                col_expr(has("queue_count"), "queue_count", "NULL"),
+                col_expr(has("updated_at"), "updated_at", "datetime('now')"),
+                col_expr(has("format_version"), "COALESCE(format_version,0)", "0"),
+            );
+            dst.execute(
+                &format!(
+                    "INSERT INTO crawl_checkpoint (id, start_username, visited_json, queue_json,
+                        crawled_count, visited_count, queue_count, updated_at, format_version)
+                     {}",
+                    select
+                ),
+                [],
+            )?;
+        }
+        if has_meta {
+            dst.execute("INSERT INTO db_meta (key, value) SELECT key, value FROM src.db_meta", [])?;
+        }
+        // Exact counters keep the UI accurate even if an old database had
+        // drifted metadata or legacy duplicate rows collapsed on copy.
+        dst.execute(
+            "INSERT INTO db_meta (key, value) VALUES ('users', ?1), ('edges', ?2), ('crawled', ?3)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![inserted_users, inserted_edges, crawled_count],
+        )?;
+
+        dst.execute_batch(CREATE_INDEXES_SQL)?;
+        dst.execute_batch("COMMIT;")?;
+        if src_version > 0 {
+            dst.execute_batch(&format!("PRAGMA user_version={};", src_version))?;
+        }
+        dst.execute_batch("DETACH DATABASE src;")?;
+        dst.close().map_err(|(_, e)| e)?;
+        Ok(())
+    })();
+    if let Err(e) = build {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    {
+        let f = std::fs::OpenOptions::new().read(true).open(&tmp)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("replacing {} with compacted database", path.display()))?;
+    let _ = std::fs::remove_file(format!("{}-wal", path.to_string_lossy()));
+    let _ = std::fs::remove_file(format!("{}-shm", path.to_string_lossy()));
+    let _ = tmp_str;
     Ok(())
 }
 
@@ -384,14 +769,21 @@ impl Db {
             }
         }
         let in_memory = path.to_string_lossy() == ":memory:";
+        if !in_memory
+            && std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false)
+            && database_needs_rebuild(path)?
+        {
+            compact_database(path)?;
+        }
         let conn = if in_memory {
             Connection::open_in_memory()
         } else {
             Connection::open(path)
         }
         .with_context(|| format!("opening sqlite db {}", path.display()))?;
-        conn.execute_batch(
+        conn.execute_batch(&format!(
             r#"
+            PRAGMA page_size={};
             PRAGMA journal_mode=WAL;
             PRAGMA synchronous=NORMAL;
             PRAGMA temp_store=MEMORY;
@@ -402,7 +794,8 @@ impl Db {
             PRAGMA wal_autocheckpoint=8192;
             PRAGMA journal_size_limit=67108864;
             "#,
-        )?;
+            TARGET_PAGE_SIZE
+        ))?;
         let db = Self {
             conn: Mutex::new(conn),
             read_pool: Mutex::new(Vec::new()),
@@ -448,66 +841,15 @@ impl Db {
 
     fn init(&self) -> Result<()> {
         let mut conn = self.conn.lock();
-        conn.execute_batch(
-            r#"
-            CREATE TABLE IF NOT EXISTS users (
-                username TEXT PRIMARY KEY,
-                user_id TEXT,
-                display_name TEXT,
-                bio TEXT,
-                total_xp INTEGER DEFAULT 0,
-                streak INTEGER DEFAULT 0,
-                learning_language TEXT,
-                has_plus INTEGER DEFAULT 0,
-                picture TEXT,
-                raw_json TEXT,
-                crawled INTEGER DEFAULT 0,
-                discovered_depth INTEGER,
-                updated_at TEXT DEFAULT (datetime('now'))
-            ) WITHOUT ROWID;
-            CREATE TABLE IF NOT EXISTS follows (
-                follower TEXT NOT NULL COLLATE NOCASE,
-                following TEXT NOT NULL COLLATE NOCASE,
-                PRIMARY KEY (follower, following)
-            ) WITHOUT ROWID;
-            CREATE TABLE IF NOT EXISTS crawl_checkpoint (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                start_username TEXT NOT NULL,
-                visited_json TEXT NOT NULL,
-                queue_json TEXT NOT NULL,
-                crawled_count INTEGER NOT NULL DEFAULT 0,
-                visited_count INTEGER,
-                queue_count INTEGER,
-                updated_at TEXT DEFAULT (datetime('now')),
-                format_version INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS crawl_frontier (
-                seq INTEGER PRIMARY KEY,
-                username_lower TEXT NOT NULL UNIQUE,
-                username TEXT NOT NULL,
-                depth INTEGER NOT NULL,
-                user_id_hint TEXT,
-                retries INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS crawl_visited (
-                username_lower TEXT PRIMARY KEY
-            ) WITHOUT ROWID;
-            CREATE TABLE IF NOT EXISTS db_meta (
-                key TEXT PRIMARY KEY,
-                value INTEGER NOT NULL
-            );
-            -- Case-insensitive username lookups (profile viewer, cache).
-            CREATE INDEX IF NOT EXISTS idx_users_username_nocase ON users(lower(username));
-            -- Tiny partial index covering the crawled set; avoids indexing the
-            -- million-plus uncrawled stubs in the users table.
-            CREATE INDEX IF NOT EXISTS idx_users_crawled_lower ON users(lower(username))
-                WHERE crawled=1;
-            -- The clustered primary key (follower, following) uses NOCASE
-            -- columns, so follower lookups need no extra index; only reverse
-            -- (following) lookups need one secondary index.
-            CREATE INDEX IF NOT EXISTS idx_follows_following_nocase ON follows(following);
-            "#,
-        )?;
+        conn.execute_batch(CREATE_TABLES_SQL)?;
+
+        // migration safety: add columns if missing (ignore errors)
+        let _ = conn.execute("ALTER TABLE users ADD COLUMN discovered_depth INTEGER", []);
+        let _ = conn.execute("ALTER TABLE users ADD COLUMN picture TEXT", []);
+        let _ = conn.execute("ALTER TABLE crawl_checkpoint ADD COLUMN visited_count INTEGER", []);
+        let _ = conn.execute("ALTER TABLE crawl_checkpoint ADD COLUMN queue_count INTEGER", []);
+        let _ = conn.execute("ALTER TABLE crawl_checkpoint ADD COLUMN format_version INTEGER NOT NULL DEFAULT 0", []);
+
         // One-time compaction of the edges table: clustered NOCASE primary key
         // plus a single reverse index cuts each new edge from five B-tree
         // updates (table + PK autoindex + three secondary indexes) to two.
@@ -520,19 +862,20 @@ impl Db {
         if frontier_needs_migration(&conn)? || visited_needs_migration(&conn)? {
             migrate_frontier_and_visited(&mut conn)?;
         }
-
-        // migration safety: add columns if missing (ignore errors)
-        let _ = conn.execute("ALTER TABLE users ADD COLUMN discovered_depth INTEGER", []);
-        let _ = conn.execute("ALTER TABLE users ADD COLUMN picture TEXT", []);
-        let _ = conn.execute("ALTER TABLE crawl_checkpoint ADD COLUMN visited_count INTEGER", []);
-        let _ = conn.execute("ALTER TABLE crawl_checkpoint ADD COLUMN queue_count INTEGER", []);
-        let _ = conn.execute("ALTER TABLE crawl_checkpoint ADD COLUMN format_version INTEGER NOT NULL DEFAULT 0", []);
+        // Usernames are looked up case-insensitively everywhere. Using a
+        // NOCASE primary key removes a second full B-tree index from the hot
+        // stub-insert path.
+        if users_needs_nocase_migration(&conn)? {
+            migrate_users_nocase(&mut conn)?;
+        }
 
         // Drop indexes that are redundant with the primary keys or unused by
         // the current query set; every extra index slows down hot edge/user writes.
         conn.execute_batch(
             r#"
             DROP INDEX IF EXISTS idx_users_crawled;
+            DROP INDEX IF EXISTS idx_users_crawled_lower;
+            DROP INDEX IF EXISTS idx_users_username_nocase;
             DROP INDEX IF EXISTS idx_users_user_id;
             DROP INDEX IF EXISTS idx_users_crawled_depth;
             DROP INDEX IF EXISTS idx_users_missing_profile;
@@ -541,6 +884,7 @@ impl Db {
             DROP INDEX IF EXISTS idx_frontier_seq;
             "#,
         )?;
+        conn.execute_batch(CREATE_INDEXES_SQL)?;
 
         // Schema v2: older versions marked profiles crawled=1 even when the
         // follower/following fetch silently failed, and skip_scanned then
@@ -834,7 +1178,7 @@ impl Db {
         self.with_read(|conn| {
             let v: Option<i64> = conn
                 .query_row(
-                    "SELECT crawled FROM users WHERE lower(username)=lower(?1)",
+                    "SELECT crawled FROM users WHERE username=?1 COLLATE NOCASE",
                     params![username],
                     |r| r.get(0),
                 )
@@ -864,10 +1208,10 @@ impl Db {
     pub fn crawled_usernames(&self) -> Result<HashSet<String>> {
         self.with_read(|conn| {
             let mut out = HashSet::new();
-            let mut stmt = conn.prepare("SELECT lower(username) FROM users WHERE crawled=1")?;
+            let mut stmt = conn.prepare("SELECT username FROM users WHERE crawled=1")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             for r in rows {
-                out.insert(r?);
+                out.insert(r?.to_lowercase());
             }
             Ok(out)
         })
@@ -877,7 +1221,7 @@ impl Db {
         self.with_read(|conn| {
             let v: Option<Option<String>> = conn
                 .query_row(
-                    "SELECT user_id FROM users WHERE lower(username)=lower(?1) AND user_id IS NOT NULL AND user_id != ''",
+                    "SELECT user_id FROM users WHERE username=?1 COLLATE NOCASE AND user_id IS NOT NULL AND user_id != ''",
                     params![username],
                     |r| r.get(0),
                 )
@@ -1123,7 +1467,7 @@ impl Db {
         self.with_read(|conn| {
             let row = conn.query_row(
                 "SELECT username, user_id, display_name, bio, total_xp, streak, learning_language, has_plus, picture, raw_json
-                 FROM users WHERE lower(username)=lower(?1)",
+                 FROM users WHERE username=?1 COLLATE NOCASE",
                 params![username],
                 |r| {
                     Ok((
@@ -1168,7 +1512,7 @@ impl Db {
             let mut followers = Vec::new();
             let mut stmt = conn.prepare(
                 "SELECT u.username, u.user_id, u.display_name, u.total_xp, u.picture
-                 FROM follows f JOIN users u ON lower(u.username)=lower(f.follower)
+                 FROM follows f JOIN users u ON u.username=f.follower
                  WHERE f.following=?1
                  ORDER BY u.total_xp DESC LIMIT 2000"
             )?;
@@ -1187,7 +1531,7 @@ impl Db {
             let mut following = Vec::new();
             let mut stmt = conn.prepare(
                 "SELECT u.username, u.user_id, u.display_name, u.total_xp, u.picture
-                 FROM follows f JOIN users u ON lower(u.username)=lower(f.following)
+                 FROM follows f JOIN users u ON u.username=f.following
                  WHERE f.follower=?1
                  ORDER BY u.total_xp DESC LIMIT 2000"
             )?;
@@ -1209,7 +1553,7 @@ impl Db {
     pub fn get_cached_user_for_skip(&self, username: &str) -> Result<Option<CachedUser>> {
         self.with_read(|conn| {
             let row = conn.query_row(
-                "SELECT username, user_id, streak, crawled, raw_json FROM users WHERE lower(username)=lower(?1)",
+                "SELECT username, user_id, streak, crawled, raw_json FROM users WHERE username=?1 COLLATE NOCASE",
                 params![username],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, Option<String>>(4)?))
             ).optional()?;
@@ -1402,7 +1746,7 @@ impl Db {
             )?;
             let mut crawled_stmt = if skip_scanned {
                 Some(conn.prepare(
-                    "SELECT crawled FROM users WHERE lower(username)=lower(?1)",
+                    "SELECT crawled FROM users WHERE username=?1 COLLATE NOCASE",
                 )?)
             } else {
                 None
@@ -1424,7 +1768,7 @@ impl Db {
                     // Query each candidate separately: SQLite's planner prefers
                     // the low-cardinality `crawled` index for a correlated
                     // subquery and falls back to scanning all crawled users.
-                    // Looking up by username uses idx_users_username_nocase.
+                    // Looking up by username uses the NOCASE users primary key.
                     let crawled: Option<i64> = cstmt
                         .query_row(params![entry.username], |row| row.get(0))
                         .optional()?;
@@ -1779,6 +2123,200 @@ mod tests {
             .unwrap();
         assert!(fresh_sql.to_ascii_uppercase().contains("WITHOUT ROWID"));
         assert!(fresh_sql.to_ascii_uppercase().contains("COLLATE NOCASE"));
+    }
+
+    #[test]
+    fn legacy_users_migrates_to_nocase_primary_key() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE users (
+                username TEXT PRIMARY KEY,
+                user_id TEXT,
+                display_name TEXT,
+                bio TEXT,
+                total_xp INTEGER DEFAULT 0,
+                streak INTEGER DEFAULT 0,
+                learning_language TEXT,
+                has_plus INTEGER DEFAULT 0,
+                picture TEXT,
+                raw_json TEXT,
+                crawled INTEGER DEFAULT 0,
+                discovered_depth INTEGER,
+                updated_at TEXT DEFAULT (datetime('now'))
+            ) WITHOUT ROWID;
+            CREATE TABLE db_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+            INSERT INTO db_meta (key, value) VALUES ('users', 3), ('edges', 0), ('crawled', 2);
+            INSERT INTO users (username, user_id, total_xp, crawled, raw_json)
+            VALUES ('Alice', '1', 10, 1, '{}'), ('Bob', '2', 20, 0, NULL),
+                   ('alice', '9', 999, 0, NULL), ('ALICE', '8', 5000, 1, NULL);
+            "#,
+        )
+        .unwrap();
+        assert!(users_needs_nocase_migration(&conn).unwrap());
+        migrate_users_nocase(&mut conn).unwrap();
+        assert!(!users_needs_nocase_migration(&conn).unwrap());
+        let sql: String = conn
+            .query_row("SELECT sql FROM sqlite_master WHERE name='users'", [], |r| r.get(0))
+            .unwrap();
+        assert!(sql.to_ascii_uppercase().contains("COLLATE NOCASE"));
+        assert!(!sql.to_ascii_uppercase().contains("WITHOUT ROWID"));
+        let uid: String = conn
+            .query_row("SELECT user_id FROM users WHERE username='alice' COLLATE NOCASE", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(uid, "1");
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2);
+        // Prefer the crawled profile with raw_json over stub duplicates.
+        let (uid, crawled): (String, i64) = conn
+            .query_row("SELECT user_id, crawled FROM users WHERE username='alice'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((uid.as_str(), crawled), ("1", 1));
+        let meta: Vec<(String, i64)> = {
+            let mut stmt = conn.prepare("SELECT key, value FROM db_meta ORDER BY key").unwrap();
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(meta, vec![("crawled".into(), 1), ("edges".into(), 0), ("users".into(), 2)]);
+    }
+
+    #[test]
+    fn legacy_page_size_database_compacts_to_1k_pages() {
+        let path = temp_db_path("compact");
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), ext));
+        }
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"
+                PRAGMA page_size=4096;
+                CREATE TABLE users (
+                    username TEXT PRIMARY KEY,
+                    user_id TEXT,
+                    display_name TEXT,
+                    bio TEXT,
+                    total_xp INTEGER DEFAULT 0,
+                    streak INTEGER DEFAULT 0,
+                    learning_language TEXT,
+                    has_plus INTEGER DEFAULT 0,
+                    picture TEXT,
+                    raw_json TEXT,
+                    crawled INTEGER DEFAULT 0,
+                    discovered_depth INTEGER,
+                    updated_at TEXT DEFAULT (datetime('now'))
+                ) WITHOUT ROWID;
+                CREATE TABLE follows (
+                    follower TEXT NOT NULL,
+                    following TEXT NOT NULL,
+                    PRIMARY KEY (follower, following)
+                );
+                CREATE TABLE db_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+                INSERT INTO users (username, user_id, display_name, total_xp, crawled, raw_json)
+                VALUES ('Alice', '1', 'Alice A', 100, 1, '{}'), ('Bob', '2', 'Bob B', 50, 0, NULL),
+                       ('alice', '9', 'Alice Stub', 5000, 0, NULL);
+                INSERT INTO follows VALUES ('bob', 'alice');
+                INSERT INTO db_meta VALUES ('users', 3), ('edges', 1), ('crawled', 2);
+                PRAGMA user_version=2;
+                "#,
+            )
+            .unwrap();
+        }
+        assert!(database_needs_rebuild(&path).unwrap());
+        let db = Db::open(&path).unwrap();
+        let page_size: i64 = db.conn.lock().query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+        assert_eq!(page_size, 1024);
+        let s = db.stats().unwrap();
+        assert_eq!((s.users, s.edges, s.crawled), (2, 1, 1));
+        assert_eq!(db.get_known_user_id("ALICE").unwrap().as_deref(), Some("1"));
+        let user_count: i64 = db.conn.lock().query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0)).unwrap();
+        assert_eq!(user_count, 2);
+        let sql: String = db
+            .conn
+            .lock()
+            .query_row("SELECT sql FROM sqlite_master WHERE name='users'", [], |r| r.get(0))
+            .unwrap();
+        assert!(sql.to_ascii_uppercase().contains("COLLATE NOCASE"));
+        assert!(!sql.to_ascii_uppercase().contains("WITHOUT ROWID"));
+        let f = db.get_friends("Alice").unwrap();
+        assert_eq!(f.0.len(), 1);
+        assert_eq!(f.0[0].username, "Bob");
+        drop(db);
+        assert!(!database_needs_rebuild(&path).unwrap());
+        for ext in ["", "-wal", "-shm", ".compact.tmp"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), ext));
+        }
+    }
+
+    #[test]
+    fn fresh_database_uses_target_page_size_and_without_rowid_users_rebuild() {
+        let fresh = temp_db_path("fresh");
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", fresh.display(), ext));
+        }
+        {
+            let db = Db::open(&fresh).unwrap();
+            let page_size: i64 = db.conn.lock().query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+            assert_eq!(page_size, TARGET_PAGE_SIZE);
+        }
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", fresh.display(), ext));
+        }
+
+        let path = temp_db_path("rebuild_rowid");
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), ext));
+        }
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"
+                PRAGMA page_size=1024;
+                CREATE TABLE users (
+                    username TEXT PRIMARY KEY COLLATE NOCASE,
+                    user_id TEXT,
+                    display_name TEXT,
+                    bio TEXT,
+                    total_xp INTEGER DEFAULT 0,
+                    streak INTEGER DEFAULT 0,
+                    learning_language TEXT,
+                    has_plus INTEGER DEFAULT 0,
+                    picture TEXT,
+                    raw_json TEXT,
+                    crawled INTEGER DEFAULT 0,
+                    discovered_depth INTEGER,
+                    updated_at TEXT DEFAULT (datetime('now'))
+                ) WITHOUT ROWID;
+                CREATE TABLE follows (
+                    follower TEXT NOT NULL COLLATE NOCASE,
+                    following TEXT NOT NULL COLLATE NOCASE,
+                    PRIMARY KEY (follower, following)
+                ) WITHOUT ROWID;
+                CREATE TABLE db_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+                INSERT INTO users (username, user_id, total_xp, crawled) VALUES ('Alice', '1', 10, 1);
+                INSERT INTO db_meta VALUES ('users', 1), ('edges', 0), ('crawled', 1);
+                PRAGMA user_version=2;
+                "#,
+            )
+            .unwrap();
+        }
+        assert!(database_needs_rebuild(&path).unwrap());
+        let db = Db::open(&path).unwrap();
+        let sql: String = db
+            .conn
+            .lock()
+            .query_row("SELECT sql FROM sqlite_master WHERE name='users'", [], |r| r.get(0))
+            .unwrap();
+        assert!(sql.to_ascii_uppercase().contains("COLLATE NOCASE"));
+        assert!(!sql.to_ascii_uppercase().contains("WITHOUT ROWID"));
+        assert_eq!(db.stats().unwrap().users, 1);
+        drop(db);
+        assert!(!database_needs_rebuild(&path).unwrap());
+        for ext in ["", "-wal", "-shm", ".compact.tmp"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), ext));
+        }
     }
 
     #[test]
